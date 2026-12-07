@@ -3,6 +3,7 @@ package undo
 import (
 	"context"
 	"fmt"
+	"time"
 
 	imapPkg "github.com/beheoxinh/hsx2mail/internal/imap"
 	"github.com/emersion/go-imap/v2"
@@ -27,7 +28,6 @@ type UndoContext interface {
 // FlagChangeCommand handles read/star flag changes
 type FlagChangeCommand struct {
 	BaseCommand
-	ctx           context.Context
 	undoCtx       UndoContext
 	accountID     string
 	folderPath    string
@@ -39,7 +39,7 @@ type FlagChangeCommand struct {
 
 // NewFlagChangeCommand creates a new FlagChangeCommand
 func NewFlagChangeCommand(
-	ctx context.Context,
+	_ context.Context,
 	undoCtx UndoContext,
 	accountID, folderPath string,
 	messageIDs []string,
@@ -50,7 +50,6 @@ func NewFlagChangeCommand(
 ) *FlagChangeCommand {
 	return &FlagChangeCommand{
 		BaseCommand:   NewBaseCommand(description),
-		ctx:           ctx,
 		undoCtx:       undoCtx,
 		accountID:     accountID,
 		folderPath:    folderPath,
@@ -66,15 +65,18 @@ func (c *FlagChangeCommand) Execute() error { return nil }
 
 // Undo reverses the flag change
 func (c *FlagChangeCommand) Undo() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
 	// Get IMAP connection
-	client, release, err := c.undoCtx.GetIMAPConnectionForUndo(c.ctx, c.accountID)
+	client, release, err := c.undoCtx.GetIMAPConnectionForUndo(ctx, c.accountID)
 	if err != nil {
 		return fmt.Errorf("failed to get IMAP connection: %w", err)
 	}
 	defer release()
 
 	// Select mailbox
-	if _, err := client.SelectMailbox(c.ctx, c.folderPath); err != nil {
+	if _, err := client.SelectMailbox(ctx, c.folderPath); err != nil {
 		return fmt.Errorf("failed to select mailbox: %w", err)
 	}
 
@@ -185,9 +187,13 @@ type MultiMoveCommand struct {
 
 // NewMultiMoveCommand creates one undo entry covering every partition.
 func NewMultiMoveCommand(moves []MoveCommand, description string) *MultiMoveCommand {
+	var undoCtx UndoContext
+	if len(moves) > 0 {
+		undoCtx = moves[0].undoCtx
+	}
 	return &MultiMoveCommand{
 		BaseCommand: NewBaseCommand(description),
-		undoCtx:     moves[0].undoCtx,
+		undoCtx:     undoCtx,
 		moves:       append([]MoveCommand(nil), moves...),
 	}
 }

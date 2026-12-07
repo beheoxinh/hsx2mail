@@ -24,6 +24,8 @@ type Scheduler struct {
 	wg            sync.WaitGroup
 	running       bool
 	runningMu     sync.Mutex
+	activeMu      sync.Mutex
+	active        map[string]bool
 	checkInterval time.Duration
 }
 
@@ -33,6 +35,7 @@ func NewScheduler(syncer *Syncer, store *Store) *Scheduler {
 		syncer:        syncer,
 		store:         store,
 		log:           logging.WithComponent("carddav-scheduler"),
+		active:        make(map[string]bool),
 		checkInterval: 1 * time.Minute, // Check every minute if any source is due
 	}
 }
@@ -134,10 +137,33 @@ func (s *Scheduler) syncDueSources() {
 			continue
 		}
 
+		if s.ctx.Err() != nil {
+			return
+		}
+
+		// Prevent overlapping syncs for the same source.
+		s.activeMu.Lock()
+		if s.active == nil {
+			s.active = make(map[string]bool)
+		}
+		if s.active[source.ID] {
+			s.activeMu.Unlock()
+			continue
+		}
+		s.active[source.ID] = true
+		s.activeMu.Unlock()
+
 		s.log.Debug().Str("source", source.Name).Msg("Source is due for sync")
 
-		// Sync in background (don't block the scheduler)
+		// Sync in background (tracked by wg so Stop awaits completion)
+		s.wg.Add(1)
 		go func(sourceID string) {
+			defer s.wg.Done()
+			defer func() {
+				s.activeMu.Lock()
+				delete(s.active, sourceID)
+				s.activeMu.Unlock()
+			}()
 			if err := s.syncer.SyncSource(sourceID); err != nil {
 				s.log.Error().Err(err).Str("sourceID", sourceID).Msg("Background sync failed")
 			}

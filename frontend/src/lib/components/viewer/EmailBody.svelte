@@ -3,13 +3,14 @@
   import Icon from '@iconify/svelte'
   import { BrowserOpenURL } from '../../../../wailsjs/runtime/runtime'
   import { GetInlineAttachments, AddImageAllowlist, OpenURL } from '../../../../wailsjs/go/app/App'
-  import { clearCache, getCached, setCache } from '../../stores/inlineAttachmentCache'
+  import { getCached, setCache } from '../../stores/inlineAttachmentCache'
   import { isImageAllowedSync, refreshImageAllowlist } from '$lib/stores/imageAllowlist.svelte'
   import { setFocusedPane, focusPreviousPane, focusNextPane } from '$lib/stores/keyboard.svelte'
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu'
   import { _ } from '$lib/i18n'
   import { toasts } from '$lib/stores/toast'
   import { getAlwaysLoadImages, getThemeMode } from '$lib/stores/settings.svelte'
+  import { getIsDarkActive, getThemeMailStyles } from '$lib/stores/theme.svelte'
   import { createIframeReadiness } from '$lib/utils/iframeReadiness'
 
   interface Props {
@@ -26,12 +27,15 @@
 
   let { messageId, accountId: _accountId, bodyHtml = '', bodyText = '', fromEmail = '', onCompose, onImagesLoaded, encryptedInlineAttachments, darken = false }: Props = $props()
 
-  // Inline attachment bytes (decrypted) are cached by message id for the
-  // duration of the view. Only one EmailBody is mounted at a time, so dropping
-  // the whole cache on unmount both bounds the memory and stops one message's
-  // decrypted content outliving its view.
+  // Component-scoped nonce keeps srcdoc byte-identical across no-op reactive
+  // re-evaluations so iframeState.write() can skip redundant reloads, while
+  // still blocking arbitrary <script> tags injected inside email HTML.
+  const scriptNonce = crypto.randomUUID().replace(/-/g, '')
+
+  // Cleanup only timers owned by this EmailBody instance. Do NOT wipe the
+  // shared inlineAttachmentCache here: ConversationViewer mounts one EmailBody
+  // per expanded message and owns thread-level cache clearing.
   onDestroy(() => {
-    clearCache()
     if (readyFallback !== undefined) clearTimeout(readyFallback)
   })
 
@@ -73,15 +77,16 @@
   let hasRemoteImages = $derived(checkForRemoteImages(bodyHtml))
 
   // Outer iframe element bg: matches the dark-mail surface color (derived from
-  // active theme) when darken=true, otherwise white. Reactive to theme changes
-  // via getThemeMode() so the iframe outer color updates when user switches.
+  // cached active theme styles) when darken=true, otherwise white. Reactive to
+  // theme changes via getThemeMode()/getIsDarkActive().
   let iframeOuterBg = $derived.by(() => {
     void getThemeMode()
-    return darken ? getChromeBgHsl() : 'white'
+    void getIsDarkActive()
+    return darken ? getThemeMailStyles().bgHsl : 'white'
   })
 
-  // Loading placeholder SVG
-  const loadingPlaceholder = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'%3E%3Crect fill='%23f3f4f6' width='120' height='80' rx='4'/%3E%3Cg transform='translate(60,40)'%3E%3Ccircle cx='0' cy='0' r='12' fill='none' stroke='%239ca3af' stroke-width='2' stroke-dasharray='20 10'%3E%3CanimateTransform attributeName='transform' type='rotate' from='0' to='360' dur='1s' repeatCount='indefinite'/%3E%3C/circle%3E%3C/g%3E%3Ctext x='60' y='65' text-anchor='middle' fill='%239ca3af' font-size='9' font-family='sans-serif'%3ELoading...%3C/text%3E%3C/svg%3E`
+  // Static loading placeholder SVG (avoids infinite SMIL animation in WebKitGTK)
+  const loadingPlaceholder = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='80' viewBox='0 0 120 80'%3E%3Crect fill='%23f3f4f6' width='120' height='80' rx='4'/%3E%3Cg transform='translate(60,40)'%3E%3Ccircle cx='0' cy='0' r='12' fill='none' stroke='%239ca3af' stroke-width='2' stroke-dasharray='20 10'/%3E%3C/g%3E%3Ctext x='60' y='65' text-anchor='middle' fill='%239ca3af' font-size='9' font-family='sans-serif'%3ELoading...%3C/text%3E%3C/svg%3E`
 
   // Regex pattern for CSS url() with remote http(s) URLs.
   // Handles all quote styles: raw ' or ", decimal &#39;/&#34;, hex &#x27;/&#x22;, named &apos;/&quot;
@@ -132,72 +137,22 @@
     return processed
   }
 
-  // Reads the active theme's chrome lightness so the dark-mail filter can tune
-  // its invert amount — pure black is too dark against most themes' chrome.
-  // For themes whose --background hue carries enough chromaticity that the
-  // partial-invert + hue-rotate composes into visible color shifts, declare
-  // --dark-mail-bg-l (number 0-100) to override with an explicit value.
   function getChromeBgLightness(): number {
-    const styles = getComputedStyle(document.documentElement)
-    const override = styles.getPropertyValue('--dark-mail-bg-l').trim()
-    if (override) {
-      const n = parseFloat(override)
-      if (!Number.isNaN(n)) return Math.max(0, Math.min(1, n / 100))
-    }
-    const bg = styles.getPropertyValue('--background').trim()
-    const lMatch = bg.match(/(\d+(?:\.\d+)?)%\s*$/)
-    if (lMatch) {
-      const l = parseFloat(lMatch[1])
-      if (!Number.isNaN(l)) return Math.max(0, Math.min(1, l / 100))
-    }
-    return 0
+    return getThemeMailStyles().bgLightness
   }
 
-  // Returns the chrome bg as `hsl(...)` for the iframe element's outer
-  // background, matching the rendered dark-mail surface so the rounded
-  // corner clip has no color seam.
-  function getChromeBgHsl(): string {
-    const styles = getComputedStyle(document.documentElement)
-    const bg = styles.getPropertyValue('--background').trim()
-    return bg ? `hsl(${bg})` : '#000'
-  }
-
-  // Per-theme dark-mail saturation override. <1 desaturates the inverted
-  // email surface to cancel out the warm/red chromatic shift that partial
-  // invert + hue-rotate(180deg) leaves on the residual chromaticity of
-  // most input content. Default 1 (no change).
   function getChromeBgSaturate(): number {
-    const override = getComputedStyle(document.documentElement)
-      .getPropertyValue('--dark-mail-saturate').trim()
-    if (override) {
-      const n = parseFloat(override)
-      if (!Number.isNaN(n) && n > 0) return n
-    }
-    return 1
+    return getThemeMailStyles().saturate
   }
 
-  // Per-theme dark-mail hue rotation override (degrees, signed). Shifts the
-  // residual chromaticity of the inverted email surface toward a specific
-  // hue family — e.g., -20 to cool down a cool-toned theme's surface that
-  // would otherwise read as warm gray. Default 0 (no shift, GPU-skipped).
   function getChromeBgHueRotate(): number {
-    const override = getComputedStyle(document.documentElement)
-      .getPropertyValue('--dark-mail-hue').trim()
-    if (override) {
-      const n = parseFloat(override)
-      if (!Number.isNaN(n)) return n
-    }
-    return 0
+    return getThemeMailStyles().hueRotate
   }
 
   function buildIframeContent(html: string, applyDarken: boolean): string {
     const processedHtml = processHtml(html, imagesBlocked)
     const imgSrc = imagesBlocked ? "'self' data:" : '* data:'
-    // Per-render nonce: the renderer script below carries it, so nothing
-    // embedded in the email HTML can execute. With `script-src 'unsafe-inline'`
-    // a `<script>` or event handler in a mail ran with full DOM access in this
-    // frame. ponytail: 'unsafe-inline' + no nonce was the old contract.
-    const nonce = crypto.randomUUID().replace(/-/g, '')
+    const nonce = scriptNonce
 
     // Double-invert: page-level invert + image-level re-invert keeps photos
     // looking normal while flipping text, backgrounds, and CSS-defined colors.
@@ -222,8 +177,16 @@
 `
 
     const iframeScript = `
+      var lastSentHeight = 0;
+      var lastInnerWidth = window.innerWidth;
       function sendHeight() {
-        var height = document.body.scrollHeight;
+        var root = document.getElementById('hsx-body-root');
+        var rawHeight = root
+          ? Math.max(root.scrollHeight, Math.ceil(root.getBoundingClientRect().height))
+          : document.body.scrollHeight;
+        var height = Math.max(0, Math.ceil(rawHeight));
+        if (height <= 0 || height === lastSentHeight) return;
+        lastSentHeight = height;
         window.parent.postMessage({ type: 'iframe-height', height: height }, '*');
       }
       
@@ -285,8 +248,14 @@
         window.parent.postMessage({ type: 'iframe-ready' }, '*');
       });
       
-      window.addEventListener('resize', sendHeight);
-      new ResizeObserver(sendHeight).observe(document.body);
+      window.addEventListener('resize', function() {
+        if (window.innerWidth !== lastInnerWidth) {
+          lastInnerWidth = window.innerWidth;
+          sendHeight();
+        }
+      });
+      var resizeTarget = document.getElementById('hsx-body-root') || document.body;
+      new ResizeObserver(sendHeight).observe(resizeTarget);
       setTimeout(sendHeight, 50);
       setTimeout(sendHeight, 200);
       
@@ -401,7 +370,8 @@
       -ms-overflow-style: none; /* IE/Edge */
     }
     html::-webkit-scrollbar, body::-webkit-scrollbar { display: none; /* Chrome/Safari/WebKit */ }
-    body { padding: 16px; }
+    body { padding: 0; }
+    #hsx-body-root { display: flow-root; padding: 16px; }
     img { max-width: 100%; height: auto; }
     /* Ensure empty paragraphs (blank lines) render with visible height */
     p:empty { min-height: 1em; }
@@ -415,7 +385,7 @@
   </sty` + `le>
 </head>
 <body>
-${processedHtml}
+<div id="hsx-body-root">${processedHtml}</div>
 <scr` + `ipt nonce="${nonce}">${iframeScript}</scr` + `ipt>
 </body>
 </html>`
@@ -484,12 +454,18 @@ ${processedHtml}
     }, READY_FALLBACK_MS)
   }
 
+  let lastIframeHeight = 0
+
   function handleIframeMessage(event: MessageEvent) {
     // Only handle messages from this component's iframe
     if (event.source !== iframeElement?.contentWindow) return
 
     if (event.data?.type === 'iframe-height' && iframeElement) {
-      iframeElement.style.height = `${event.data.height + 20}px`
+      const nextHeight = Math.ceil(Number(event.data.height) || 0)
+      if (nextHeight > 0 && nextHeight !== lastIframeHeight) {
+        lastIframeHeight = nextHeight
+        iframeElement.style.height = `${nextHeight}px`
+      }
     } else if (event.data?.type === 'iframe-ready') {
       markIframeReady()
     } else if (event.data?.type === 'open-link') {
@@ -680,6 +656,7 @@ ${processedHtml}
 
     GetInlineAttachments(id)
       .then((result: Record<string, string>) => {
+        if (id !== messageId) return
         const data = result || {}
         inlineAttachments = data
         if (Object.keys(data).length > 0) {
@@ -687,6 +664,7 @@ ${processedHtml}
         }
       })
       .catch((err: Error) => {
+        if (id !== messageId) return
         console.error('[EmailBody] Fetch error:', err)
       })
   })
@@ -696,6 +674,7 @@ ${processedHtml}
     const html = bodyHtml
     void imagesBlocked // dependency only
     void getThemeMode() // rebuild when theme changes so dark-mail invert re-derives
+    void getIsDarkActive() // rebuild when OS portal theme toggles in system mode
     const applyDarken = darken
 
     if (iframeElement && html) {
@@ -706,6 +685,7 @@ ${processedHtml}
       // no-op pass, a theme dependency that re-derived to the same string), so
       // compare first and skip the reload when the bytes are identical.
       if (!iframeState.write(content)) return
+      lastIframeHeight = 0
       iframeElement.srcdoc = content
       iframeReady = false
       lastSentMessageId = null

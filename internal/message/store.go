@@ -335,7 +335,7 @@ func (s *Store) ListByFolder(folderID string, offset, limit int) ([]*MessageHead
 		messages = append(messages, m)
 	}
 
-	return messages, nil
+	return messages, rows.Err()
 }
 
 // ListConversationsUnifiedInbox returns conversations from all inbox folders across all accounts
@@ -424,7 +424,7 @@ func (s *Store) ListConversationsUnifiedInbox(offset, limit int, sortOrder, filt
 		conversations = append(conversations, c)
 	}
 
-	return conversations, nil
+	return conversations, rows.Err()
 }
 
 // CountConversationsUnifiedInbox returns the total count of conversations across all inbox folders
@@ -453,29 +453,29 @@ func (s *Store) CountConversationsUnifiedInbox(filter string) (int, error) {
 // GetUnifiedInboxUnreadCount returns the total unread message count across all inbox folders
 // Uses the cached folder.unread_count values to stay consistent with sidebar folder counts
 func (s *Store) GetUnifiedInboxUnreadCount() (int, error) {
-	// First, log individual inbox folders for debugging
-	debugQuery := `
-		SELECT f.id, f.name, f.folder_type, f.unread_count, a.name as account_name, a.enabled
-		FROM folders f
-		INNER JOIN accounts a ON f.account_id = a.id
-		WHERE f.folder_type = 'inbox'
-	`
-	rows, err := s.db.Query(debugQuery)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var folderID, folderName, folderType, accountName string
-			var unreadCount int
-			var enabled bool
-			if err := rows.Scan(&folderID, &folderName, &folderType, &unreadCount, &accountName, &enabled); err == nil {
-				s.log.Debug().
-					Str("folderID", folderID).
-					Str("folderName", folderName).
-					Str("folderType", folderType).
-					Int("unreadCount", unreadCount).
-					Str("accountName", accountName).
-					Bool("enabled", enabled).
-					Msg("Inbox folder for unified count")
+	if s.log.Debug().Enabled() {
+		debugQuery := `
+			SELECT f.id, f.name, f.folder_type, f.unread_count, a.name as account_name, a.enabled
+			FROM folders f
+			INNER JOIN accounts a ON f.account_id = a.id
+			WHERE f.folder_type = 'inbox'
+		`
+		if rows, err := s.db.Query(debugQuery); err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var folderID, folderName, folderType, accountName string
+				var unreadCount int
+				var enabled bool
+				if err := rows.Scan(&folderID, &folderName, &folderType, &unreadCount, &accountName, &enabled); err == nil {
+					s.log.Debug().
+						Str("folderID", folderID).
+						Str("folderName", folderName).
+						Str("folderType", folderType).
+						Int("unreadCount", unreadCount).
+						Str("accountName", accountName).
+						Bool("enabled", enabled).
+						Msg("Inbox folder for unified count")
+				}
 			}
 		}
 	}
@@ -488,7 +488,7 @@ func (s *Store) GetUnifiedInboxUnreadCount() (int, error) {
 	`
 
 	var count int
-	err = s.db.QueryRow(query).Scan(&count)
+	err := s.db.QueryRow(query).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count unified inbox unread: %w", err)
 	}
@@ -523,7 +523,7 @@ func (s *Store) GetUnreadMessageIDsByFolder(folderID string) ([]string, error) {
 		}
 		ids = append(ids, id)
 	}
-	return ids, nil
+	return ids, rows.Err()
 }
 
 // GetReadMessageIDsByFolder returns the IDs of all read messages in a folder
@@ -542,7 +542,7 @@ func (s *Store) GetReadMessageIDsByFolder(folderID string) ([]string, error) {
 		}
 		ids = append(ids, id)
 	}
-	return ids, nil
+	return ids, rows.Err()
 }
 
 // GetAllIDsByFolder returns the IDs of all messages in a folder
@@ -561,7 +561,167 @@ func (s *Store) GetAllIDsByFolder(folderID string) ([]string, error) {
 		}
 		ids = append(ids, id)
 	}
-	return ids, nil
+	return ids, rows.Err()
+}
+
+// GetHeader returns a message's metadata by ID without loading body_text or body_html.
+// Use this instead of Get() when callers only need AccountID, FolderID, UID, or flags.
+func (s *Store) GetHeader(id string) (*Message, error) {
+	query := `
+		SELECT id, account_id, folder_id, uid, message_id, in_reply_to, thread_id,
+		       subject, from_name, from_email, to_list, cc_list, bcc_list, reply_to, date,
+		       snippet, is_read, is_starred, is_answered, is_forwarded, is_draft, is_deleted,
+		       size, has_attachments, body_fetched,
+		       read_receipt_to, read_receipt_handled,
+		       smime_status, smime_signer_email, smime_signer_subject,
+		       smime_encrypted, (smime_raw_body IS NOT NULL) as has_smime,
+		       pgp_status, pgp_signer_email, pgp_signer_key_id,
+		       pgp_encrypted, (pgp_raw_body IS NOT NULL) as has_pgp,
+		       received_at
+		FROM messages
+		WHERE id = ?
+	`
+
+	m := &Message{}
+	var messageID, inReplyTo, threadID, toList, ccList, bccList, replyTo, snippet, readReceiptTo sql.NullString
+	var smimeStatus, smimeSignerEmail, smimeSignerSubject sql.NullString
+	var pgpStatus, pgpSignerEmail, pgpSignerKeyID sql.NullString
+	var dateStr, receivedAtStr sql.NullString
+	var uidI64 int64
+
+	err := s.db.QueryRow(query, id).Scan(
+		&m.ID, &m.AccountID, &m.FolderID, &uidI64, &messageID, &inReplyTo, &threadID,
+		&m.Subject, &m.FromName, &m.FromEmail, &toList, &ccList, &bccList, &replyTo, &dateStr,
+		&snippet, &m.IsRead, &m.IsStarred, &m.IsAnswered, &m.IsForwarded, &m.IsDraft, &m.IsDeleted,
+		&m.Size, &m.HasAttachments, &m.BodyFetched,
+		&readReceiptTo, &m.ReadReceiptHandled,
+		&smimeStatus, &smimeSignerEmail, &smimeSignerSubject,
+		&m.SMIMEEncrypted, &m.HasSMIME,
+		&pgpStatus, &pgpSignerEmail, &pgpSignerKeyID,
+		&m.PGPEncrypted, &m.HasPGP,
+		&receivedAtStr,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get message header: %w", err)
+	}
+	m.UID = uint32(uidI64)
+	if messageID.Valid {
+		m.MessageID = messageID.String
+	}
+	if inReplyTo.Valid {
+		m.InReplyTo = inReplyTo.String
+	}
+	if threadID.Valid {
+		m.ThreadID = threadID.String
+	}
+	if toList.Valid {
+		m.ToList = toList.String
+	}
+	if ccList.Valid {
+		m.CcList = ccList.String
+	}
+	if bccList.Valid {
+		m.BccList = bccList.String
+	}
+	if replyTo.Valid {
+		m.ReplyTo = replyTo.String
+	}
+	if dateStr.Valid && dateStr.String != "" {
+		m.Date = parseTimeString(dateStr.String)
+	}
+	if snippet.Valid {
+		m.Snippet = snippet.String
+	}
+	if readReceiptTo.Valid {
+		m.ReadReceiptTo = readReceiptTo.String
+	}
+	if smimeStatus.Valid {
+		m.SMIMEStatus = smimeStatus.String
+	}
+	if smimeSignerEmail.Valid {
+		m.SMIMESignerEmail = smimeSignerEmail.String
+	}
+	if smimeSignerSubject.Valid {
+		m.SMIMESignerSubject = smimeSignerSubject.String
+	}
+	if pgpStatus.Valid {
+		m.PGPStatus = pgpStatus.String
+	}
+	if pgpSignerEmail.Valid {
+		m.PGPSignerEmail = pgpSignerEmail.String
+	}
+	if pgpSignerKeyID.Valid {
+		m.PGPSignerKeyID = pgpSignerKeyID.String
+	}
+	if receivedAtStr.Valid && receivedAtStr.String != "" {
+		m.ReceivedAt = parseTimeString(receivedAtStr.String)
+	}
+	return m, nil
+}
+
+// GetHeadersByUIDs batch-fetches header metadata (no bodies) for the given UIDs in a folder.
+func (s *Store) GetHeadersByUIDs(folderID string, uids []uint32) (map[uint32]*Message, error) {
+	result := make(map[uint32]*Message, len(uids))
+	if len(uids) == 0 {
+		return result, nil
+	}
+
+	for start := 0; start < len(uids); start += maxBatchPlaceholders {
+		end := start + maxBatchPlaceholders
+		if end > len(uids) {
+			end = len(uids)
+		}
+		chunk := uids[start:end]
+
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, folderID)
+		for _, u := range chunk {
+			args = append(args, u)
+		}
+
+		query := fmt.Sprintf(`
+			SELECT id, account_id, folder_id, uid, subject, from_name, from_email, date,
+			       snippet, is_read, is_starred, has_attachments
+			FROM messages
+			WHERE folder_id = ? AND uid IN (%s)
+		`, makePlaceholders(len(chunk)))
+
+		rows, err := s.db.Query(query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query headers by UIDs: %w", err)
+		}
+		for rows.Next() {
+			m := &Message{}
+			var snippet, dateStr sql.NullString
+			var uidI64 int64
+			if err := rows.Scan(
+				&m.ID, &m.AccountID, &m.FolderID, &uidI64,
+				&m.Subject, &m.FromName, &m.FromEmail, &dateStr,
+				&snippet, &m.IsRead, &m.IsStarred, &m.HasAttachments,
+			); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("failed to scan message header: %w", err)
+			}
+			m.UID = uint32(uidI64)
+			if snippet.Valid {
+				m.Snippet = snippet.String
+			}
+			if dateStr.Valid && dateStr.String != "" {
+				m.Date = parseTimeString(dateStr.String)
+			}
+			result[m.UID] = m
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("failed to iterate headers by UIDs: %w", err)
+		}
+		rows.Close()
+	}
+
+	return result, nil
 }
 
 // Get returns a full message by ID
@@ -1105,6 +1265,44 @@ func (s *Store) DeleteByUID(folderID string, uid uint32) error {
 	return nil
 }
 
+// DeleteByUIDs deletes multiple messages by folder ID and UIDs in chunked batches
+// inside a single transaction.
+func (s *Store) DeleteByUIDs(folderID string, uids []uint32) error {
+	if len(uids) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin batch delete: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for start := 0; start < len(uids); start += maxBatchPlaceholders {
+		end := start + maxBatchPlaceholders
+		if end > len(uids) {
+			end = len(uids)
+		}
+		chunk := uids[start:end]
+
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, folderID)
+		for _, u := range chunk {
+			args = append(args, u)
+		}
+
+		query := fmt.Sprintf("DELETE FROM messages WHERE folder_id = ? AND uid IN (%s)", makePlaceholders(len(chunk)))
+		if _, err := tx.Exec(query, args...); err != nil {
+			return fmt.Errorf("failed to delete messages by UIDs: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit batch delete: %w", err)
+	}
+	return nil
+}
+
 // DeleteByFolder deletes all messages in a folder
 func (s *Store) DeleteByFolder(folderID string) error {
 	_, err := s.db.Exec("DELETE FROM messages WHERE folder_id = ?", folderID)
@@ -1333,6 +1531,67 @@ func (s *Store) HasCopiesInOtherFolders(messageIDHeader string, excludeFolderID 
 	return count > 0, nil
 }
 
+// HasCopiesInOtherFoldersBatch checks in batched queries which of messageIDHeaders
+// have at least one live copy in another folder (excluding excludeFolderID) for accountID.
+func (s *Store) HasCopiesInOtherFoldersBatch(accountID, excludeFolderID string, messageIDHeaders []string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if len(messageIDHeaders) == 0 {
+		return out, nil
+	}
+
+	seen := make(map[string]bool, len(messageIDHeaders))
+	unique := make([]string, 0, len(messageIDHeaders))
+	for _, mid := range messageIDHeaders {
+		if mid == "" || seen[mid] {
+			continue
+		}
+		seen[mid] = true
+		unique = append(unique, mid)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	for start := 0; start < len(unique); start += maxBatchPlaceholders {
+		end := start + maxBatchPlaceholders
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, accountID, excludeFolderID)
+		for _, mid := range chunk {
+			args = append(args, mid)
+		}
+
+		query := fmt.Sprintf(`
+			SELECT DISTINCT message_id FROM messages
+			WHERE account_id = ? AND folder_id != ? AND uid > 0 AND message_id IN (%s)
+		`, makePlaceholders(len(chunk)))
+
+		rows, err := s.db.Query(query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to batch check copies: %w", err)
+		}
+		for rows.Next() {
+			var mid string
+			if err := rows.Scan(&mid); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("failed to scan copy check: %w", err)
+			}
+			out[mid] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("failed to iterate copy check: %w", err)
+		}
+		rows.Close()
+	}
+
+	return out, nil
+}
+
 // GetAllUIDs returns all UIDs for a folder
 func (s *Store) GetAllUIDs(folderID string) ([]uint32, error) {
 	// ORDER BY is not cosmetic: callers merge this against the server's sorted
@@ -1357,7 +1616,7 @@ func (s *Store) GetAllUIDs(folderID string) ([]uint32, error) {
 		uids = append(uids, uid)
 	}
 
-	return uids, nil
+	return uids, rows.Err()
 }
 
 // GetHighestUID returns the highest UID in a folder
@@ -1476,7 +1735,7 @@ func (s *Store) GetMessagesWithoutBody(folderID string, limit int, sinceDate tim
 		}
 		ids = append(ids, id)
 	}
-	return ids, nil
+	return ids, rows.Err()
 }
 
 // MessageWithSize holds a message ID and its RFC822 size for batch planning
@@ -1517,7 +1776,7 @@ func (s *Store) GetMessagesWithoutBodyAndSize(folderID string, limit int, sinceD
 		}
 		messages = append(messages, msg)
 	}
-	return messages, nil
+	return messages, rows.Err()
 }
 
 // CountMessagesWithoutBody returns the count of messages that don't have their body fetched,
@@ -1635,38 +1894,47 @@ type UIDInfo struct {
 
 // GetMessageUIDsAndFolder returns UIDs and folder_ids for multiple messages in one query
 func (s *Store) GetMessageUIDsAndFolder(messageIDs []string) (map[string]UIDInfo, error) {
+	result := make(map[string]UIDInfo, len(messageIDs))
 	if len(messageIDs) == 0 {
-		return make(map[string]UIDInfo), nil
+		return result, nil
 	}
 
-	// Build placeholders for IN clause
-	placeholders := make([]string, len(messageIDs))
-	args := make([]interface{}, len(messageIDs))
-	for i, id := range messageIDs {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-
-	query := fmt.Sprintf(
-		"SELECT id, uid, folder_id FROM messages WHERE id IN (%s)",
-		strings.Join(placeholders, ", "),
-	)
-
-	rows, err := s.db.Query(query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query message UIDs: %w", err)
-	}
-	defer rows.Close()
-
-	result := make(map[string]UIDInfo)
-	for rows.Next() {
-		var id string
-		var uidI64 int64
-		var folderID string
-		if err := rows.Scan(&id, &uidI64, &folderID); err != nil {
-			return nil, fmt.Errorf("failed to scan message UID: %w", err)
+	for start := 0; start < len(messageIDs); start += maxBatchPlaceholders {
+		end := start + maxBatchPlaceholders
+		if end > len(messageIDs) {
+			end = len(messageIDs)
 		}
-		result[id] = UIDInfo{UID: uint32(uidI64), FolderID: folderID}
+		chunk := messageIDs[start:end]
+
+		args := make([]interface{}, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+
+		query := fmt.Sprintf(
+			"SELECT id, uid, folder_id FROM messages WHERE id IN (%s)",
+			makePlaceholders(len(chunk)),
+		)
+
+		rows, err := s.db.Query(query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query message UIDs: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			var uidI64 int64
+			var folderID string
+			if err := rows.Scan(&id, &uidI64, &folderID); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("failed to scan message UID: %w", err)
+			}
+			result[id] = UIDInfo{UID: uint32(uidI64), FolderID: folderID}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("failed to iterate message UIDs: %w", err)
+		}
+		rows.Close()
 	}
 
 	return result, nil
@@ -1906,7 +2174,7 @@ func (s *Store) ListConversationsByFolder(folderID string, offset, limit int, so
 		conversations = append(conversations, c)
 	}
 
-	return conversations, nil
+	return conversations, rows.Err()
 }
 
 // parseParticipantsJSON parses a JSON array of {name, email} objects from
@@ -1999,10 +2267,10 @@ func (s *Store) threadMemberIDs(accountID, normalizedThreadID string) ([]string,
 	rows, err := s.db.Query(`
 		SELECT id FROM messages
 		WHERE account_id = ? AND REPLACE(REPLACE(COALESCE(thread_id, id), '<', ''), '>', '') = ?
-		UNION ALL
+		UNION
 		SELECT id FROM messages
 		WHERE account_id = ? AND REPLACE(REPLACE(message_id, '<', ''), '>', '') = ?
-		UNION ALL
+		UNION
 		SELECT id FROM messages
 		WHERE account_id = ? AND REPLACE(REPLACE(in_reply_to, '<', ''), '>', '') = ?
 	`,
@@ -2110,44 +2378,7 @@ func (s *Store) GetConversation(threadID, folderID string) (*Conversation, error
 	// Scope to current folder + Sent + Drafts (for full conversation context)
 	folderFilter := "AND (m.folder_id = ? OR f.folder_type IN ('sent', 'drafts'))"
 
-	summaryQuery := fmt.Sprintf(`
-		SELECT
-			COALESCE(MIN(m.subject), '') as subject,
-			COALESCE(MAX(m.snippet), '') as snippet,
-			COUNT(*) as message_count,
-			COALESCE(SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END), 0) as unread_count,
-			COALESCE(MAX(CASE WHEN m.has_attachments = 1 THEN 1 ELSE 0 END), 0) as has_attachments,
-			COALESCE(MAX(CASE WHEN m.is_starred = 1 THEN 1 ELSE 0 END), 0) as is_starred,
-			MAX(m.date) as latest_date
-		FROM messages m
-		INNER JOIN folders f ON m.folder_id = f.id
-		WHERE m.account_id = ? %s
-		%s %s
-	`, memberIDFilter, trashFilter, folderFilter)
-
 	c := &Conversation{ThreadID: threadID}
-	var latestDateStr sql.NullString
-
-	summaryArgs := append([]any{accountID}, memberArgs...)
-	summaryArgs = append(summaryArgs, folderID)
-	err = s.db.QueryRow(summaryQuery, summaryArgs...).Scan(
-		&c.Subject,
-		&c.Snippet,
-		&c.MessageCount,
-		&c.UnreadCount,
-		&c.HasAttachments,
-		&c.IsStarred,
-		&latestDateStr,
-	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to get conversation summary: %w", err)
-	}
-	if latestDateStr.Valid && latestDateStr.String != "" {
-		c.LatestDate = parseTimeString(latestDateStr.String)
-	}
 
 	// Get messages in the thread from current folder + Sent + Drafts
 	// This gives full conversation context without cross-folder bleed
@@ -2264,16 +2495,39 @@ func (s *Store) GetConversation(threadID, folderID string) (*Conversation, error
 			m.ReceivedAt = parseTimeString(receivedAtStr.String)
 		}
 
-		s.log.Debug().
-			Str("id", m.ID).
-			Str("messageID", m.MessageID).
-			Str("threadID", m.ThreadID).
-			Str("subject", m.Subject).
-			Int("bodyTextLen", len(m.BodyText)).
-			Int("bodyHTMLLen", len(m.BodyHTML)).
-			Msg("GetConversation found message")
-
 		c.Messages = append(c.Messages, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate thread messages: %w", err)
+	}
+	if len(c.Messages) == 0 {
+		return nil, nil
+	}
+
+	// Derive summary fields directly from loaded messages (avoids a duplicate scan query)
+	c.MessageCount = len(c.Messages)
+	c.Subject = c.Messages[0].Subject
+	c.Snippet = c.Messages[0].Snippet
+	c.LatestDate = c.Messages[0].Date
+	for _, msg := range c.Messages {
+		if msg.Subject < c.Subject {
+			c.Subject = msg.Subject
+		}
+		if msg.Snippet > c.Snippet {
+			c.Snippet = msg.Snippet
+		}
+		if !msg.IsRead {
+			c.UnreadCount++
+		}
+		if msg.HasAttachments {
+			c.HasAttachments = true
+		}
+		if msg.IsStarred {
+			c.IsStarred = true
+		}
+		if msg.Date.After(c.LatestDate) {
+			c.LatestDate = msg.Date
+		}
 	}
 
 	s.log.Debug().
@@ -2323,14 +2577,15 @@ func (s *Store) FindThreadIDsBatch(accountID string, refs []string) (map[string]
 		return out, nil
 	}
 
-	for start := 0; start < len(refs); start += maxBatchPlaceholders {
-		end := start + maxBatchPlaceholders
+	const maxRefsPerChunk = maxBatchPlaceholders / 3 // each ref expands to 3 bind variants
+	for start := 0; start < len(refs); start += maxRefsPerChunk {
+		end := start + maxRefsPerChunk
 		if end > len(refs) {
 			end = len(refs)
 		}
 		chunk := refs[start:end]
 
-		args := make([]any, 0, len(chunk)+1)
+		args := make([]any, 0, len(chunk)*3+1)
 		args = append(args, accountID)
 		formVariants := make([]string, 0, len(chunk)*3)
 		for _, ref := range chunk {
@@ -2446,19 +2701,14 @@ func (s *Store) ReconcileThreads(accountID, messageID, threadID string) (int, er
 		return 0, nil
 	}
 
-	// Find messages that have in_reply_to pointing to this message's ID
-	// and update their thread_id to match
-	// We check multiple formats of the message ID (with/without angle brackets)
+	// Update messages whose in_reply_to matches normalizedMsgID using the
+	// normalized expression index (idx_messages_in_reply_to_norm).
 	query := `
-		UPDATE messages 
+		UPDATE messages
 		SET thread_id = ?
-		WHERE account_id = ? 
-		AND thread_id != ?
-		AND (
-			REPLACE(REPLACE(in_reply_to, '<', ''), '>', '') = ?
-			OR in_reply_to = ?
-			OR in_reply_to = ?
-		)
+		WHERE account_id = ?
+		AND thread_id IS NOT ?
+		AND REPLACE(REPLACE(in_reply_to, '<', ''), '>', '') = ?
 	`
 
 	result, err := s.db.Exec(query,
@@ -2466,8 +2716,6 @@ func (s *Store) ReconcileThreads(accountID, messageID, threadID string) (int, er
 		accountID,
 		threadID,
 		normalizedMsgID,
-		normalizedMsgID,
-		"<"+normalizedMsgID+">",
 	)
 	if err != nil {
 		return 0, fmt.Errorf("failed to reconcile threads: %w", err)
@@ -2499,15 +2747,11 @@ func (s *Store) ReconcileThreadsForNewMessage(accountID, messageUUID, messageID,
 	if normalizedInReplyTo != "" {
 		var existingThreadID sql.NullString
 		err := s.db.QueryRow(`
-			SELECT COALESCE(thread_id, id) FROM messages 
-			WHERE account_id = ? 
-			AND (
-				REPLACE(REPLACE(message_id, '<', ''), '>', '') = ?
-				OR message_id = ?
-				OR message_id = ?
-			)
+			SELECT COALESCE(thread_id, id) FROM messages
+			WHERE account_id = ?
+			AND REPLACE(REPLACE(message_id, '<', ''), '>', '') = ?
 			LIMIT 1
-		`, accountID, normalizedInReplyTo, normalizedInReplyTo, "<"+normalizedInReplyTo+">").Scan(&existingThreadID)
+		`, accountID, normalizedInReplyTo).Scan(&existingThreadID)
 
 		if err == nil && existingThreadID.Valid && existingThreadID.String != "" {
 			existingNormalized := normalizeMessageID(existingThreadID.String)
@@ -2538,6 +2782,87 @@ func (s *Store) ReconcileThreadsForNewMessage(accountID, messageUUID, messageID,
 	return nil
 }
 
+// UpdateThreadsAndReconcileBatch applies computed thread IDs and reconciles
+// bidirectional parent/child thread links for a header batch in a single transaction.
+func (s *Store) UpdateThreadsAndReconcileBatch(accountID string, msgs []*Message, threadIDs map[string]string) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin thread reconcile tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	updStmt, err := tx.Prepare(`UPDATE messages SET thread_id = ? WHERE id = ?`)
+	if err != nil {
+		return fmt.Errorf("prepare update thread_id: %w", err)
+	}
+	defer updStmt.Close()
+
+	findParentStmt, err := tx.Prepare(`
+		SELECT COALESCE(thread_id, id) FROM messages
+		WHERE account_id = ?
+		AND REPLACE(REPLACE(message_id, '<', ''), '>', '') = ?
+		LIMIT 1
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare parent lookup: %w", err)
+	}
+	defer findParentStmt.Close()
+
+	reconcileStmt, err := tx.Prepare(`
+		UPDATE messages
+		SET thread_id = ?
+		WHERE account_id = ?
+		AND thread_id IS NOT ?
+		AND REPLACE(REPLACE(in_reply_to, '<', ''), '>', '') = ?
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare reconcile children: %w", err)
+	}
+	defer reconcileStmt.Close()
+
+	for _, m := range msgs {
+		threadID := threadIDs[m.ID]
+		if threadID != "" && threadID != m.ThreadID {
+			m.ThreadID = threadID
+			if _, err := updStmt.Exec(threadID, m.ID); err != nil {
+				s.log.Warn().Err(err).Str("messageId", m.ID).Msg("Failed to update thread ID")
+			}
+		}
+
+		normalizedMsgID := normalizeMessageID(m.MessageID)
+		normalizedThreadID := normalizeMessageID(m.ThreadID)
+		normalizedInReplyTo := normalizeMessageID(m.InReplyTo)
+
+		if normalizedInReplyTo != "" {
+			var existingThreadID sql.NullString
+			if err := findParentStmt.QueryRow(accountID, normalizedInReplyTo).Scan(&existingThreadID); err == nil && existingThreadID.Valid && existingThreadID.String != "" {
+				existingNormalized := normalizeMessageID(existingThreadID.String)
+				if existingNormalized != normalizedThreadID {
+					m.ThreadID = existingNormalized
+					if _, err := updStmt.Exec(existingNormalized, m.ID); err == nil {
+						normalizedThreadID = existingNormalized
+					}
+				}
+			}
+		}
+
+		if normalizedMsgID != "" {
+			if _, err := reconcileStmt.Exec(normalizedThreadID, accountID, normalizedThreadID, normalizedMsgID); err != nil {
+				s.log.Warn().Err(err).Str("messageId", m.ID).Msg("Failed to reconcile child threads")
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit thread reconcile batch: %w", err)
+	}
+	return nil
+}
+
 // UpdateFlagsBatch updates flags for multiple messages by their IDs
 // Pass nil for flags you don't want to update
 func (s *Store) UpdateFlagsBatch(ids []string, isRead, isStarred *bool) error {
@@ -2545,39 +2870,55 @@ func (s *Store) UpdateFlagsBatch(ids []string, isRead, isStarred *bool) error {
 		return nil
 	}
 
-	// Build dynamic SET clause based on what's being updated
 	var setClauses []string
-	var args []interface{}
+	var flagArgs []interface{}
 
 	if isRead != nil {
 		setClauses = append(setClauses, "is_read = ?")
-		args = append(args, *isRead)
+		flagArgs = append(flagArgs, *isRead)
 	}
 	if isStarred != nil {
 		setClauses = append(setClauses, "is_starred = ?")
-		args = append(args, *isStarred)
+		flagArgs = append(flagArgs, *isStarred)
 	}
 
 	if len(setClauses) == 0 {
 		return nil
 	}
+	setSQL := strings.Join(setClauses, ", ")
 
-	// Build placeholders for IN clause
-	placeholders := make([]string, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args = append(args, id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin update flags tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	maxIDs := maxBatchPlaceholders - len(flagArgs)
+	for start := 0; start < len(ids); start += maxIDs {
+		end := start + maxIDs
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+
+		args := make([]interface{}, 0, len(flagArgs)+len(chunk))
+		args = append(args, flagArgs...)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+
+		query := fmt.Sprintf(
+			"UPDATE messages SET %s WHERE id IN (%s)",
+			setSQL,
+			makePlaceholders(len(chunk)),
+		)
+		if _, err := tx.Exec(query, args...); err != nil {
+			return fmt.Errorf("failed to update flags batch: %w", err)
+		}
 	}
 
-	query := fmt.Sprintf(
-		"UPDATE messages SET %s WHERE id IN (%s)",
-		strings.Join(setClauses, ", "),
-		strings.Join(placeholders, ", "),
-	)
-
-	_, err := s.db.Exec(query, args...)
-	if err != nil {
-		return fmt.Errorf("failed to update flags batch: %w", err)
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit update flags batch: %w", err)
 	}
 	return nil
 }
@@ -2596,20 +2937,35 @@ func (s *Store) MarkBodyFailed(messageIDs []string) error {
 		return nil
 	}
 
-	placeholders := make([]string, len(messageIDs))
-	args := make([]interface{}, len(messageIDs))
-	for i, id := range messageIDs {
-		placeholders[i] = "?"
-		args[i] = id
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin mark body-failed tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for start := 0; start < len(messageIDs); start += maxBatchPlaceholders {
+		end := start + maxBatchPlaceholders
+		if end > len(messageIDs) {
+			end = len(messageIDs)
+		}
+		chunk := messageIDs[start:end]
+
+		args := make([]interface{}, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+
+		query := fmt.Sprintf(
+			"UPDATE messages SET body_failed = 1 WHERE id IN (%s)",
+			makePlaceholders(len(chunk)),
+		)
+		if _, err := tx.Exec(query, args...); err != nil {
+			return fmt.Errorf("failed to mark messages body-failed: %w", err)
+		}
 	}
 
-	query := fmt.Sprintf(
-		"UPDATE messages SET body_failed = 1 WHERE id IN (%s)",
-		strings.Join(placeholders, ", "),
-	)
-
-	if _, err := s.db.Exec(query, args...); err != nil {
-		return fmt.Errorf("failed to mark messages body-failed: %w", err)
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit mark body-failed tx: %w", err)
 	}
 	return nil
 }
@@ -2647,7 +3003,7 @@ func (s *Store) MoveMessages(ids []string, newFolderID string) error {
 	}
 
 	// Deduplicate message IDs to prevent constraint violations
-	seen := make(map[string]bool)
+	seen := make(map[string]bool, len(ids))
 	uniqueIDs := make([]string, 0, len(ids))
 	for _, id := range ids {
 		if !seen[id] {
@@ -2656,21 +3012,37 @@ func (s *Store) MoveMessages(ids []string, newFolderID string) error {
 		}
 	}
 
-	placeholders := make([]string, len(uniqueIDs))
-	args := []interface{}{newFolderID}
-	for i, id := range uniqueIDs {
-		placeholders[i] = "?"
-		args = append(args, id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin move messages tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	maxIDs := maxBatchPlaceholders - 1
+	for start := 0; start < len(uniqueIDs); start += maxIDs {
+		end := start + maxIDs
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		chunk := uniqueIDs[start:end]
+
+		args := make([]interface{}, 0, len(chunk)+1)
+		args = append(args, newFolderID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+
+		query := fmt.Sprintf(
+			"UPDATE messages SET folder_id = ?, uid = -rowid WHERE id IN (%s)",
+			makePlaceholders(len(chunk)),
+		)
+		if _, err := tx.Exec(query, args...); err != nil {
+			return fmt.Errorf("failed to move messages: %w", err)
+		}
 	}
 
-	query := fmt.Sprintf(
-		"UPDATE messages SET folder_id = ?, uid = -rowid WHERE id IN (%s)",
-		strings.Join(placeholders, ", "),
-	)
-
-	_, err := s.db.Exec(query, args...)
-	if err != nil {
-		return fmt.Errorf("failed to move messages: %w", err)
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit move messages: %w", err)
 	}
 	return nil
 }
@@ -2692,33 +3064,45 @@ func (s *Store) GetIDsByMessageIDs(accountID, folderID string, rfc822MessageIDs 
 		return nil, nil
 	}
 
-	placeholders := make([]string, len(rfc822MessageIDs))
-	args := []interface{}{accountID, folderID}
-	for i, mid := range rfc822MessageIDs {
-		placeholders[i] = "?"
-		args = append(args, mid)
-	}
-
-	query := fmt.Sprintf(
-		"SELECT id FROM messages WHERE account_id = ? AND folder_id = ? AND uid > 0 AND message_id IN (%s)",
-		strings.Join(placeholders, ", "),
-	)
-
-	rows, err := s.db.Query(query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query messages: %w", err)
-	}
-	defer rows.Close()
-
 	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("failed to scan message ID: %w", err)
+	maxIDs := maxBatchPlaceholders - 2
+	for start := 0; start < len(rfc822MessageIDs); start += maxIDs {
+		end := start + maxIDs
+		if end > len(rfc822MessageIDs) {
+			end = len(rfc822MessageIDs)
 		}
-		ids = append(ids, id)
+		chunk := rfc822MessageIDs[start:end]
+
+		args := make([]interface{}, 0, len(chunk)+2)
+		args = append(args, accountID, folderID)
+		for _, mid := range chunk {
+			args = append(args, mid)
+		}
+
+		query := fmt.Sprintf(
+			"SELECT id FROM messages WHERE account_id = ? AND folder_id = ? AND uid > 0 AND message_id IN (%s)",
+			makePlaceholders(len(chunk)),
+		)
+
+		rows, err := s.db.Query(query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query messages: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("failed to scan message ID: %w", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("failed to iterate message IDs: %w", err)
+		}
+		rows.Close()
 	}
-	return ids, rows.Err()
+	return ids, nil
 }
 
 // DeleteBatch deletes multiple messages by their IDs
@@ -2727,54 +3111,79 @@ func (s *Store) DeleteBatch(ids []string) error {
 		return nil
 	}
 
-	placeholders := make([]string, len(ids))
-	args := make([]interface{}, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin delete batch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for start := 0; start < len(ids); start += maxBatchPlaceholders {
+		end := start + maxBatchPlaceholders
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+
+		args := make([]interface{}, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+
+		query := fmt.Sprintf("DELETE FROM messages WHERE id IN (%s)", makePlaceholders(len(chunk)))
+		if _, err := tx.Exec(query, args...); err != nil {
+			return fmt.Errorf("failed to delete messages batch: %w", err)
+		}
 	}
 
-	query := fmt.Sprintf("DELETE FROM messages WHERE id IN (%s)", strings.Join(placeholders, ", "))
-	_, err := s.db.Exec(query, args...)
-	if err != nil {
-		return fmt.Errorf("failed to delete messages batch: %w", err)
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit delete batch: %w", err)
 	}
 	return nil
 }
 
-// GetByIDs retrieves multiple messages by their IDs.
-//
-// Body payloads are deliberately not projected. Every caller is a bulk flag or
-// move path (app/actions.go, app/undo.go) that reads only id, account_id,
-// folder_id, uid, message_id and the flags, yet the old SELECT dragged
-// body_text/body_html -- potentially megabytes of HTML per row -- through the
-// driver for every row of the IN list. Callers that need a body use Get() or
-// GetByUID().
-// SpansMultipleAccounts returns true when the given message IDs belong
-// to two or more different accounts. Cheap (single SELECT COUNT
-// DISTINCT against the indexed account_id column) — used by bulk-action
-// callers in app/actions.go to decide between the single-account fast
-// path and the cross-account partition+dispatch path. A nil/short input
-// returns false without hitting the DB.
 func (s *Store) SpansMultipleAccounts(ids []string) (bool, error) {
 	if len(ids) < 2 {
 		return false, nil
 	}
-	placeholders := make([]string, len(ids))
-	args := make([]interface{}, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
+	var firstAccount string
+	for start := 0; start < len(ids); start += maxBatchPlaceholders {
+		end := start + maxBatchPlaceholders
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		args := make([]interface{}, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		query := fmt.Sprintf(
+			"SELECT DISTINCT account_id FROM messages WHERE id IN (%s) LIMIT 2",
+			makePlaceholders(len(chunk)),
+		)
+		rows, err := s.db.Query(query, args...)
+		if err != nil {
+			return false, fmt.Errorf("failed to check account span: %w", err)
+		}
+		for rows.Next() {
+			var acct string
+			if err := rows.Scan(&acct); err != nil {
+				rows.Close()
+				return false, fmt.Errorf("failed to scan account span: %w", err)
+			}
+			if firstAccount == "" {
+				firstAccount = acct
+			} else if acct != firstAccount {
+				rows.Close()
+				return true, nil
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return false, fmt.Errorf("failed to iterate account span: %w", err)
+		}
+		rows.Close()
 	}
-	query := fmt.Sprintf(
-		"SELECT COUNT(DISTINCT account_id) FROM messages WHERE id IN (%s)",
-		strings.Join(placeholders, ", "),
-	)
-	var n int
-	if err := s.db.QueryRow(query, args...).Scan(&n); err != nil {
-		return false, fmt.Errorf("failed to check account span: %w", err)
-	}
-	return n > 1, nil
+	return false, nil
 }
 
 func (s *Store) GetByIDs(ids []string) ([]*Message, error) {
@@ -2782,115 +3191,125 @@ func (s *Store) GetByIDs(ids []string) ([]*Message, error) {
 		return nil, nil
 	}
 
-	placeholders := make([]string, len(ids))
-	args := make([]interface{}, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-
-	query := fmt.Sprintf(`
-		SELECT id, account_id, folder_id, uid, message_id, in_reply_to, references_list, thread_id,
-		       subject, from_name, from_email, to_list, cc_list, bcc_list, reply_to, date,
-		       snippet, is_read, is_starred, is_answered, is_forwarded, is_draft, is_deleted,
-		       size, has_attachments, body_fetched,
-		       read_receipt_to, read_receipt_handled,
-		       smime_status, smime_signer_email, smime_signer_subject,
-		       smime_encrypted, (smime_raw_body IS NOT NULL) as has_smime,
-		       pgp_status, pgp_signer_email, pgp_signer_key_id,
-		       pgp_encrypted, (pgp_raw_body IS NOT NULL) as has_pgp,
-		       received_at
-		FROM messages WHERE id IN (%s)
-	`, strings.Join(placeholders, ", "))
-
-	rows, err := s.db.Query(query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query messages: %w", err)
-	}
-	defer rows.Close()
-
 	var messages []*Message
-	for rows.Next() {
-		m := &Message{}
-		var messageID, inReplyTo, references, threadID, toList, ccList, bccList, replyTo, snippet, readReceiptTo sql.NullString
-		var smimeStatus, smimeSignerEmail, smimeSignerSubject sql.NullString
-		var pgpStatus, pgpSignerEmail, pgpSignerKeyID sql.NullString
-		var dateStr, receivedAtStr sql.NullString
-		var uidI64 int64
+	for start := 0; start < len(ids); start += maxBatchPlaceholders {
+		end := start + maxBatchPlaceholders
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
 
-		err := rows.Scan(
-			&m.ID, &m.AccountID, &m.FolderID, &uidI64, &messageID, &inReplyTo, &references, &threadID,
-			&m.Subject, &m.FromName, &m.FromEmail, &toList, &ccList, &bccList, &replyTo, &dateStr,
-			&snippet, &m.IsRead, &m.IsStarred, &m.IsAnswered, &m.IsForwarded, &m.IsDraft, &m.IsDeleted,
-			&m.Size, &m.HasAttachments, &m.BodyFetched,
-			&readReceiptTo, &m.ReadReceiptHandled,
-			&smimeStatus, &smimeSignerEmail, &smimeSignerSubject,
-			&m.SMIMEEncrypted, &m.HasSMIME,
-			&pgpStatus, &pgpSignerEmail, &pgpSignerKeyID,
-			&m.PGPEncrypted, &m.HasPGP,
-			&receivedAtStr,
-		)
+		args := make([]interface{}, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+
+		query := fmt.Sprintf(`
+			SELECT id, account_id, folder_id, uid, message_id, in_reply_to, references_list, thread_id,
+			       subject, from_name, from_email, to_list, cc_list, bcc_list, reply_to, date,
+			       snippet, is_read, is_starred, is_answered, is_forwarded, is_draft, is_deleted,
+			       size, has_attachments, body_fetched,
+			       read_receipt_to, read_receipt_handled,
+			       smime_status, smime_signer_email, smime_signer_subject,
+			       smime_encrypted, (smime_raw_body IS NOT NULL) as has_smime,
+			       pgp_status, pgp_signer_email, pgp_signer_key_id,
+			       pgp_encrypted, (pgp_raw_body IS NOT NULL) as has_pgp,
+			       received_at
+			FROM messages WHERE id IN (%s)
+		`, makePlaceholders(len(chunk)))
+
+		rows, err := s.db.Query(query, args...)
 		if err != nil {
-			return nil, fmt.Errorf("failed to scan message: %w", err)
+			return nil, fmt.Errorf("failed to query messages: %w", err)
 		}
-		m.UID = uint32(uidI64)
+		for rows.Next() {
+			m := &Message{}
+			var messageID, inReplyTo, references, threadID, toList, ccList, bccList, replyTo, snippet, readReceiptTo sql.NullString
+			var smimeStatus, smimeSignerEmail, smimeSignerSubject sql.NullString
+			var pgpStatus, pgpSignerEmail, pgpSignerKeyID sql.NullString
+			var dateStr, receivedAtStr sql.NullString
+			var uidI64 int64
 
-		if messageID.Valid {
-			m.MessageID = messageID.String
-		}
-		if inReplyTo.Valid {
-			m.InReplyTo = inReplyTo.String
-		}
-		if references.Valid {
-			m.References = references.String
-		}
-		if threadID.Valid {
-			m.ThreadID = threadID.String
-		}
-		if toList.Valid {
-			m.ToList = toList.String
-		}
-		if ccList.Valid {
-			m.CcList = ccList.String
-		}
-		if bccList.Valid {
-			m.BccList = bccList.String
-		}
-		if replyTo.Valid {
-			m.ReplyTo = replyTo.String
-		}
-		if dateStr.Valid && dateStr.String != "" {
-			m.Date = parseTimeString(dateStr.String)
-		}
-		if snippet.Valid {
-			m.Snippet = snippet.String
-		}
-		if readReceiptTo.Valid {
-			m.ReadReceiptTo = readReceiptTo.String
-		}
-		if smimeStatus.Valid {
-			m.SMIMEStatus = smimeStatus.String
-		}
-		if smimeSignerEmail.Valid {
-			m.SMIMESignerEmail = smimeSignerEmail.String
-		}
-		if smimeSignerSubject.Valid {
-			m.SMIMESignerSubject = smimeSignerSubject.String
-		}
-		if pgpStatus.Valid {
-			m.PGPStatus = pgpStatus.String
-		}
-		if pgpSignerEmail.Valid {
-			m.PGPSignerEmail = pgpSignerEmail.String
-		}
-		if pgpSignerKeyID.Valid {
-			m.PGPSignerKeyID = pgpSignerKeyID.String
-		}
-		if receivedAtStr.Valid && receivedAtStr.String != "" {
-			m.ReceivedAt = parseTimeString(receivedAtStr.String)
-		}
+			err := rows.Scan(
+				&m.ID, &m.AccountID, &m.FolderID, &uidI64, &messageID, &inReplyTo, &references, &threadID,
+				&m.Subject, &m.FromName, &m.FromEmail, &toList, &ccList, &bccList, &replyTo, &dateStr,
+				&snippet, &m.IsRead, &m.IsStarred, &m.IsAnswered, &m.IsForwarded, &m.IsDraft, &m.IsDeleted,
+				&m.Size, &m.HasAttachments, &m.BodyFetched,
+				&readReceiptTo, &m.ReadReceiptHandled,
+				&smimeStatus, &smimeSignerEmail, &smimeSignerSubject,
+				&m.SMIMEEncrypted, &m.HasSMIME,
+				&pgpStatus, &pgpSignerEmail, &pgpSignerKeyID,
+				&m.PGPEncrypted, &m.HasPGP,
+				&receivedAtStr,
+			)
+			if err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("failed to scan message: %w", err)
+			}
+			m.UID = uint32(uidI64)
 
-		messages = append(messages, m)
+			if messageID.Valid {
+				m.MessageID = messageID.String
+			}
+			if inReplyTo.Valid {
+				m.InReplyTo = inReplyTo.String
+			}
+			if references.Valid {
+				m.References = references.String
+			}
+			if threadID.Valid {
+				m.ThreadID = threadID.String
+			}
+			if toList.Valid {
+				m.ToList = toList.String
+			}
+			if ccList.Valid {
+				m.CcList = ccList.String
+			}
+			if bccList.Valid {
+				m.BccList = bccList.String
+			}
+			if replyTo.Valid {
+				m.ReplyTo = replyTo.String
+			}
+			if dateStr.Valid && dateStr.String != "" {
+				m.Date = parseTimeString(dateStr.String)
+			}
+			if snippet.Valid {
+				m.Snippet = snippet.String
+			}
+			if readReceiptTo.Valid {
+				m.ReadReceiptTo = readReceiptTo.String
+			}
+			if smimeStatus.Valid {
+				m.SMIMEStatus = smimeStatus.String
+			}
+			if smimeSignerEmail.Valid {
+				m.SMIMESignerEmail = smimeSignerEmail.String
+			}
+			if smimeSignerSubject.Valid {
+				m.SMIMESignerSubject = smimeSignerSubject.String
+			}
+			if pgpStatus.Valid {
+				m.PGPStatus = pgpStatus.String
+			}
+			if pgpSignerEmail.Valid {
+				m.PGPSignerEmail = pgpSignerEmail.String
+			}
+			if pgpSignerKeyID.Valid {
+				m.PGPSignerKeyID = pgpSignerKeyID.String
+			}
+			if receivedAtStr.Valid && receivedAtStr.String != "" {
+				m.ReceivedAt = parseTimeString(receivedAtStr.String)
+			}
+
+			messages = append(messages, m)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("failed to iterate messages: %w", err)
+		}
+		rows.Close()
 	}
 
 	return messages, nil
@@ -2919,10 +3338,9 @@ func (s *Store) SearchConversations(folderID, query string, offset, limit int, f
 		return nil, 0, fmt.Errorf("failed to count search results: %w", err)
 	}
 
-	if totalCount == 0 {
-		return nil, 0, nil
+	if totalCount == 0 || limit <= 0 {
+		return nil, totalCount, nil
 	}
-
 	// Get folder info for displaying in results
 	var folderName, folderType string
 	err = s.db.QueryRow("SELECT name, folder_type FROM folders WHERE id = ?", folderID).Scan(&folderName, &folderType)
@@ -3016,7 +3434,7 @@ func (s *Store) SearchConversations(folderID, query string, offset, limit int, f
 		results = append(results, c)
 	}
 
-	return results, totalCount, nil
+	return results, totalCount, rows.Err()
 }
 
 // SearchConversationsUnifiedInbox searches across all inbox folders for all accounts
@@ -3042,8 +3460,8 @@ func (s *Store) SearchConversationsUnifiedInbox(query string, offset, limit int,
 		return nil, 0, fmt.Errorf("failed to count unified search results: %w", err)
 	}
 
-	if totalCount == 0 {
-		return nil, 0, nil
+	if totalCount == 0 || limit <= 0 {
+		return nil, totalCount, nil
 	}
 
 	// Search across all inbox folders with account info
@@ -3141,7 +3559,7 @@ func (s *Store) SearchConversationsUnifiedInbox(query string, offset, limit int,
 		results = append(results, c)
 	}
 
-	return results, totalCount, nil
+	return results, totalCount, rows.Err()
 }
 
 // prepareFTSQuery prepares a user query for FTS5

@@ -285,6 +285,9 @@ func (w *GoogleContactsWriter) doJSON(ctx context.Context, method, urlStr string
 
 		case resp.StatusCode == http.StatusTooManyRequests, resp.StatusCode == http.StatusServiceUnavailable:
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			if retryAfter > 60*time.Second {
+				retryAfter = 60 * time.Second
+			}
 			resp.Body.Close()
 			if attempt == 1 {
 				return fmt.Errorf("google people: rate-limited after retry (status %d)", resp.StatusCode)
@@ -306,7 +309,7 @@ func (w *GoogleContactsWriter) doJSON(ctx context.Context, method, urlStr string
 
 		default:
 			defer resp.Body.Close()
-			data, _ := io.ReadAll(resp.Body)
+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 			return classifyGoogleError(resp.StatusCode, data, extractResourceName(urlStr))
 		}
 	}

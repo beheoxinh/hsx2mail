@@ -12,6 +12,7 @@ import (
 
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/emersion/go-sasl"
+	"github.com/beheoxinh/hsx2mail/internal/certificate"
 	"github.com/beheoxinh/hsx2mail/internal/logging"
 	"github.com/beheoxinh/hsx2mail/internal/oauth2"
 	"github.com/rs/zerolog"
@@ -71,13 +72,14 @@ type IdleConnection struct {
 	log            zerolog.Logger
 
 	// State
-	mu      sync.Mutex
-	running bool
-	stopCh  chan struct{}
-	doneCh  chan struct{} // Closed when goroutine exits
-	folder  string        // Currently watching folder (usually "INBOX")
-	client  *imapclient.Client
-	events  chan<- MailEvent
+	mu           sync.Mutex
+	running      bool
+	permanentErr error
+	stopCh       chan struct{}
+	doneCh       chan struct{} // Closed when goroutine exits
+	folder       string        // Currently watching folder (usually "INBOX")
+	client       *imapclient.Client
+	events       chan<- MailEvent
 }
 
 // newIdleConnection creates a new IDLE connection for an account
@@ -92,17 +94,28 @@ func newIdleConnection(accountID, accountName string, config IdleConfig, getCred
 	}
 }
 
-// sendEvent sends an event with timeout to prevent blocking
+// sendEvent sends an event to the manager channel.
+// Burst-prone events (FlagsChanged, Expunge) are sent non-blockingly so they
+// never stall go-imap's reader goroutine or crowd out EventNewMail.
 func (ic *IdleConnection) sendEvent(event MailEvent) {
+	if event.Type == EventFlagsChanged || event.Type == EventExpunge {
+		select {
+		case ic.events <- event:
+		default:
+			ic.log.Debug().Str("type", event.Type.String()).Msg("Event channel busy, coalescing burst event")
+		}
+		return
+	}
+
+	timer := time.NewTimer(ic.config.EventSendTimeout)
+	defer timer.Stop()
 	select {
 	case ic.events <- event:
-		// Event sent successfully
-	case <-time.After(ic.config.EventSendTimeout):
+	case <-timer.C:
 		ic.log.Warn().
 			Str("type", event.Type.String()).
 			Msg("Event channel full, dropping event (receiver may be stuck)")
 	case <-ic.stopCh:
-		// Connection stopping, discard event
 	}
 }
 
@@ -125,18 +138,31 @@ func (ic *IdleConnection) takeClient() *imapclient.Client {
 
 // Start starts the IDLE loop for this connection
 func (ic *IdleConnection) Start(ctx context.Context, events chan<- MailEvent) {
+	ic.startWithWG(ctx, events, nil)
+}
+
+func (ic *IdleConnection) startWithWG(ctx context.Context, events chan<- MailEvent, wg *sync.WaitGroup) {
 	ic.mu.Lock()
 	if ic.running {
 		ic.mu.Unlock()
 		return
 	}
 	ic.running = true
+	ic.permanentErr = nil
 	ic.stopCh = make(chan struct{})
 	ic.doneCh = make(chan struct{})
 	ic.events = events
 	ic.mu.Unlock()
 
-	go ic.run(ctx)
+	if wg != nil {
+		wg.Add(1)
+	}
+	go func() {
+		if wg != nil {
+			defer wg.Done()
+		}
+		ic.run(ctx)
+	}()
 }
 
 // Stop stops the IDLE connection with graceful shutdown
@@ -211,11 +237,17 @@ func (ic *IdleConnection) run(ctx context.Context) {
 
 		// Connect if needed
 		if err := ic.ensureConnected(ctx); err != nil {
-			// A revoked/expired grant (or a client-credential mismatch) is
-			// terminal: reconnecting cannot fix it, and burning the full
-			// reconnect budget just delays the re-auth prompt the user needs.
-			if errors.Is(err, oauth2.ErrReauthRequired) {
-				ic.log.Error().Err(err).Msg("IDLE stopped: re-authorization required")
+			// Terminal failures: reconnecting cannot fix revoked OAuth,
+			// invalid credentials, untrusted certs, or missing IDLE support.
+			var certErr *certificate.Error
+			if errors.Is(err, oauth2.ErrReauthRequired) ||
+				errors.Is(err, ErrIdleUnsupported) ||
+				errors.Is(err, ErrAuthFailed) ||
+				errors.As(err, &certErr) {
+				ic.mu.Lock()
+				ic.permanentErr = err
+				ic.mu.Unlock()
+				ic.log.Info().Err(err).Msg("IDLE stopped cleanly due to permanent condition")
 				return
 			}
 			attempts++
@@ -233,13 +265,16 @@ func (ic *IdleConnection) run(ctx context.Context) {
 				Int("attempt", attempts).
 				Msg("Failed to connect for IDLE, retrying")
 
+			timer := time.NewTimer(backoff)
 			select {
-			case <-time.After(backoff):
+			case <-timer.C:
 				backoff = min(backoff*2, ic.config.MaxReconnectBackoff)
 				continue
 			case <-ctx.Done():
+				timer.Stop()
 				return
 			case <-ic.stopCh:
+				timer.Stop()
 				return
 			}
 		}
@@ -363,6 +398,9 @@ func (ic *IdleConnection) ensureConnected(ctx context.Context) error {
 			options.TLSConfig = &tls.Config{ServerName: creds.Host}
 		}
 		client, err = imapclient.NewStartTLS(wrappedConn, options)
+		if err != nil {
+			_ = rawConn.Close()
+		}
 
 	case SecurityNone:
 		rawConn, dialErr := connectDialer.Dial("tcp", addr)
@@ -414,7 +452,7 @@ func (ic *IdleConnection) ensureConnected(ctx context.Context) error {
 		saslClient := NewXOAuth2Client(creds.Username, creds.AccessToken)
 		if err := client.Authenticate(saslClient); err != nil {
 			client.Close()
-			return fmt.Errorf("OAuth2 authentication failed: %w", err)
+			return fmt.Errorf("%w (OAuth2): %w", ErrAuthFailed, err)
 		}
 	default:
 		saslClient := sasl.NewPlainClient("", creds.Username, creds.Password)
@@ -422,7 +460,7 @@ func (ic *IdleConnection) ensureConnected(ctx context.Context) error {
 			// Fall back to LOGIN command
 			if err := client.Login(creds.Username, creds.Password).Wait(); err != nil {
 				client.Close()
-				return fmt.Errorf("authentication failed: %w", err)
+				return fmt.Errorf("%w: %w", ErrAuthFailed, err)
 			}
 		}
 	}
@@ -431,8 +469,7 @@ func (ic *IdleConnection) ensureConnected(ctx context.Context) error {
 	if !client.Caps().Has("IDLE") {
 		client.Close()
 		ic.log.Info().Msg("Server does not support IDLE, falling back to polling only")
-		// Return a special error that indicates IDLE is not supported
-		return fmt.Errorf("server does not support IDLE")
+		return ErrIdleUnsupported
 	}
 
 	// Select INBOX
@@ -544,23 +581,34 @@ func (m *IdleManager) SetConnectivityCheck(check func() bool) {
 
 // Start starts the IDLE manager
 func (m *IdleManager) Start(ctx context.Context) {
+	m.mu.Lock()
 	m.ctx, m.cancel = context.WithCancel(ctx)
+	m.mu.Unlock()
 	m.log.Info().Msg("IDLE manager started")
 }
 
 // Stop stops all IDLE connections
 func (m *IdleManager) Stop() {
-	if m.cancel != nil {
-		m.cancel()
-	}
-
 	m.mu.Lock()
-	for accountID, conn := range m.connections {
-		m.log.Debug().Str("account", accountID).Msg("Stopping IDLE connection")
-		conn.Stop()
-	}
+	cancel := m.cancel
+	conns := m.connections
 	m.connections = make(map[string]*IdleConnection)
 	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	var stopWG sync.WaitGroup
+	for accountID, conn := range conns {
+		m.log.Debug().Str("account", accountID).Msg("Stopping IDLE connection")
+		stopWG.Add(1)
+		go func(c *IdleConnection) {
+			defer stopWG.Done()
+			c.Stop()
+		}(conn)
+	}
+	stopWG.Wait()
 
 	m.wg.Wait()
 	m.log.Info().Msg("IDLE manager stopped")
@@ -576,13 +624,22 @@ func (m *IdleManager) StartAccount(accountID, accountName string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Check if already running
+	if m.ctx == nil {
+		m.ctx, m.cancel = context.WithCancel(context.Background())
+	}
+
+	// Check if already running or permanently disabled
 	if conn, exists := m.connections[accountID]; exists {
 		conn.mu.Lock()
 		running := conn.running
+		permErr := conn.permanentErr
 		conn.mu.Unlock()
 		if running {
 			m.log.Debug().Str("account", accountName).Msg("IDLE already running for account")
+			return
+		}
+		if permErr != nil {
+			m.log.Debug().Err(permErr).Str("account", accountName).Msg("Skipping IDLE restart for permanently disabled account")
 			return
 		}
 		// Goroutine exited (e.g., max reconnect attempts reached) — remove stale entry
@@ -594,12 +651,7 @@ func (m *IdleManager) StartAccount(accountID, accountName string) {
 	conn := newIdleConnection(accountID, accountName, m.config, m.getCredentials)
 	conn.isConnected = m.isConnected
 	m.connections[accountID] = conn
-
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		conn.Start(m.ctx, m.events)
-	}()
+	conn.startWithWG(m.ctx, m.events, &m.wg)
 
 	m.log.Info().Str("account", accountName).Msg("Started IDLE for account")
 }
@@ -607,11 +659,14 @@ func (m *IdleManager) StartAccount(accountID, accountName string) {
 // StopAccount stops IDLE for a specific account
 func (m *IdleManager) StopAccount(accountID string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if conn, exists := m.connections[accountID]; exists {
-		conn.Stop()
+	conn, exists := m.connections[accountID]
+	if exists {
 		delete(m.connections, accountID)
+	}
+	m.mu.Unlock()
+
+	if exists {
+		conn.Stop()
 		m.log.Info().Str("accountID", accountID).Msg("Stopped IDLE for account")
 	}
 }

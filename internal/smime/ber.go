@@ -5,11 +5,13 @@ import (
 	"fmt"
 )
 
+const maxBERDepth = 64
+
 // berToDER converts BER-encoded ASN.1 data to DER by resolving
 // indefinite-length constructs. Returns the data unchanged if it's
 // already valid DER.
 func berToDER(data []byte) ([]byte, error) {
-	result, _, err := convertElement(data, 0)
+	result, _, err := convertElement(data, 0, 0)
 	if err != nil {
 		return nil, fmt.Errorf("BER to DER conversion failed: %w", err)
 	}
@@ -17,7 +19,10 @@ func berToDER(data []byte) ([]byte, error) {
 }
 
 // convertElement reads one ASN.1 element at offset and returns it in DER form.
-func convertElement(data []byte, offset int) ([]byte, int, error) {
+func convertElement(data []byte, offset, depth int) ([]byte, int, error) {
+	if depth > maxBERDepth {
+		return nil, offset, fmt.Errorf("BER nesting depth exceeds %d", maxBERDepth)
+	}
 	if offset >= len(data) {
 		return nil, offset, fmt.Errorf("unexpected end of data")
 	}
@@ -54,13 +59,13 @@ func convertElement(data []byte, offset int) ([]byte, int, error) {
 		if !isConstructed {
 			return nil, offset, fmt.Errorf("indefinite length on primitive element")
 		}
-		return convertIndefinite(data, offset, tagBytes)
+		return convertIndefinite(data, offset, tagBytes, depth+1)
 	}
 
 	// Definite short form
 	if lengthByte&0x80 == 0 {
 		contentLen := int(lengthByte)
-		return convertDefinite(data, offset, contentLen, tagBytes, isConstructed)
+		return convertDefinite(data, offset, contentLen, tagBytes, isConstructed, depth+1)
 	}
 
 	// Definite long form
@@ -73,12 +78,12 @@ func convertElement(data []byte, offset int) ([]byte, int, error) {
 		contentLen = contentLen<<8 | int(data[offset])
 		offset++
 	}
-	return convertDefinite(data, offset, contentLen, tagBytes, isConstructed)
+	return convertDefinite(data, offset, contentLen, tagBytes, isConstructed, depth+1)
 }
 
 // convertDefinite handles a definite-length element, recursively converting
 // children if constructed.
-func convertDefinite(data []byte, offset, contentLen int, tagBytes []byte, isConstructed bool) ([]byte, int, error) {
+func convertDefinite(data []byte, offset, contentLen int, tagBytes []byte, isConstructed bool, depth int) ([]byte, int, error) {
 	if offset+contentLen > len(data) {
 		return nil, offset, fmt.Errorf("content extends beyond data")
 	}
@@ -91,7 +96,7 @@ func convertDefinite(data []byte, offset, contentLen int, tagBytes []byte, isCon
 	}
 
 	// Constructed: recursively convert children
-	converted, err := convertChildren(content)
+	converted, err := convertChildren(content, depth)
 	if err != nil {
 		return nil, offset, err
 	}
@@ -100,7 +105,7 @@ func convertDefinite(data []byte, offset, contentLen int, tagBytes []byte, isCon
 
 // convertIndefinite reads children until end-of-contents (0x00 0x00),
 // converts them to DER, and returns the element with definite length.
-func convertIndefinite(data []byte, offset int, tagBytes []byte) ([]byte, int, error) {
+func convertIndefinite(data []byte, offset int, tagBytes []byte, depth int) ([]byte, int, error) {
 	var children []byte
 
 	for {
@@ -112,7 +117,7 @@ func convertIndefinite(data []byte, offset int, tagBytes []byte) ([]byte, int, e
 			offset += 2
 			break
 		}
-		child, newOffset, err := convertElement(data, offset)
+		child, newOffset, err := convertElement(data, offset, depth)
 		if err != nil {
 			return nil, offset, err
 		}
@@ -124,11 +129,11 @@ func convertIndefinite(data []byte, offset int, tagBytes []byte) ([]byte, int, e
 }
 
 // convertChildren recursively converts all children in a constructed element.
-func convertChildren(data []byte) ([]byte, error) {
+func convertChildren(data []byte, depth int) ([]byte, error) {
 	var result []byte
 	offset := 0
 	for offset < len(data) {
-		child, newOffset, err := convertElement(data, offset)
+		child, newOffset, err := convertElement(data, offset, depth)
 		if err != nil {
 			return nil, err
 		}

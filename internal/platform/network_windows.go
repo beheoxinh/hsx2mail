@@ -35,7 +35,10 @@ type WindowsNetworkMonitor struct {
 }
 
 // package-level singleton so the callback can reach the Go instance
-var windowsNetMon *WindowsNetworkMonitor
+var (
+	windowsNetMonMu sync.RWMutex
+	windowsNetMon   *WindowsNetworkMonitor
+)
 
 // NewNetworkMonitor creates a new network connectivity monitor for Windows
 func NewNetworkMonitor() NetworkMonitor {
@@ -52,7 +55,9 @@ func NewNetworkMonitor() NetworkMonitor {
 //
 //	(PVOID CallerContext, PMIB_IPINTERFACE_ROW Row, MIB_NOTIFICATION_TYPE NotificationType)
 func ipInterfaceChangeCallback(callerContext, row, notificationType uintptr) uintptr {
+	windowsNetMonMu.RLock()
 	mon := windowsNetMon
+	windowsNetMonMu.RUnlock()
 	if mon == nil {
 		return 0
 	}
@@ -94,15 +99,20 @@ func checkConnected() bool {
 func (m *WindowsNetworkMonitor) Start(ctx context.Context) error {
 	log := logging.WithComponent("network-monitor")
 
+	m.mu.Lock()
 	if m.running {
+		m.mu.Unlock()
 		return nil
 	}
-
+	windowsNetMonMu.Lock()
 	windowsNetMon = m
+	windowsNetMonMu.Unlock()
 
 	// Get initial connectivity state
-	m.connected = checkConnected()
+	initialConnected := checkConnected()
+	m.connected = initialConnected
 	m.running = true
+	m.mu.Unlock()
 
 	// Register for IP interface change notifications
 	var handle windows.Handle
@@ -116,15 +126,23 @@ func (m *WindowsNetworkMonitor) Start(ctx context.Context) error {
 		uintptr(unsafe.Pointer(&handle)), // NotificationHandle
 	)
 	if ret != 0 {
+		m.mu.Lock()
 		m.running = false
-		windowsNetMon = nil
+		m.mu.Unlock()
+		windowsNetMonMu.Lock()
+		if windowsNetMon == m {
+			windowsNetMon = nil
+		}
+		windowsNetMonMu.Unlock()
 		log.Warn().Err(err).Msg("Failed to register for IP interface change notifications")
 		return err
 	}
 
+	m.mu.Lock()
 	m.handle = handle
+	m.mu.Unlock()
 
-	log.Info().Bool("connected", m.connected).Msg("Network monitor started (NotifyIpInterfaceChange)")
+	log.Info().Bool("connected", initialConnected).Msg("Network monitor started (NotifyIpInterfaceChange)")
 	return nil
 }
 
@@ -218,18 +236,25 @@ func (m *WindowsNetworkMonitor) Invalidate() {
 func (m *WindowsNetworkMonitor) Stop() error {
 	log := logging.WithComponent("network-monitor")
 
+	m.mu.Lock()
 	if !m.running {
+		m.mu.Unlock()
 		return nil
 	}
-
 	m.running = false
+	handle := m.handle
+	m.handle = 0
+	m.mu.Unlock()
 
-	if m.handle != 0 {
-		procCancelMibChangeNotify2.Call(uintptr(m.handle))
-		m.handle = 0
+	if handle != 0 {
+		procCancelMibChangeNotify2.Call(uintptr(handle))
 	}
 
-	windowsNetMon = nil
+	windowsNetMonMu.Lock()
+	if windowsNetMon == m {
+		windowsNetMon = nil
+	}
+	windowsNetMonMu.Unlock()
 
 	log.Info().Msg("Network monitor stopped (Windows)")
 	return nil

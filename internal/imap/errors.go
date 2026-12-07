@@ -20,4 +20,10 @@ var (
 
 	// ErrAccountNotFound indicates the account was not found
 	ErrAccountNotFound = errors.New("account not found")
+
+	// ErrIdleUnsupported indicates the server does not advertise IDLE capability
+	ErrIdleUnsupported = errors.New("server does not support IDLE")
+
+	// ErrAuthFailed indicates IMAP authentication failed with invalid credentials
+	ErrAuthFailed = errors.New("IMAP authentication failed")
 )

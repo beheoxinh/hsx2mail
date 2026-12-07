@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
   import Icon from '@iconify/svelte'
   import * as Dialog from '$lib/components/ui/dialog'
   import * as Tabs from '$lib/components/ui/tabs'
@@ -70,16 +69,11 @@
   // immediately so the user sees what each theme looks like before saving.
   // The revert path is in handleOpenChange when the dialog closes unsaved.
   $effect(() => {
-    if (loading || !themeMode) return
+    if (!open || loading || !themeMode) return
     applyThemeFromMode(themeMode as ThemeMode)
   })
 
-  // Load settings on mount
-  onMount(async () => {
-    await loadSettings()
-  })
-
-  // Also load when dialog opens
+  // Load settings only when dialog opens (avoids 22 Wails IPC calls at boot)
   $effect(() => {
     if (open) {
       loadSettings()

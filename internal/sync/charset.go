@@ -16,12 +16,30 @@ import (
 	"golang.org/x/text/encoding/htmlindex"
 )
 
+var (
+	metaCharsetRe          = regexp.MustCompile(`(?i)<meta[^>]+charset=["']?([^"'\s>]+)`)
+	metaHTTPequivCharsetRe = regexp.MustCompile(`(?i)<meta[^>]+content=["'][^"']*charset=([^"'\s;]+)`)
+	sharedWordDecoder      = &mime.WordDecoder{
+		CharsetReader: func(charsetName string, r io.Reader) (io.Reader, error) {
+			// First try the go-message charset package
+			if reader, err := msgcharset.Reader(charsetName, r); err == nil {
+				return reader, nil
+			}
+			// Fall back to htmlindex for broader charset support (GB2312, GBK, Big5, etc.)
+			enc, err := htmlindex.Get(charsetName)
+			if err != nil {
+				return nil, fmt.Errorf("unknown charset: %s", charsetName)
+			}
+			return enc.NewDecoder().Reader(r), nil
+		},
+	}
+)
+
 // decodeQuotedPrintableIfNeeded detects and decodes quoted-printable content if it wasn't already decoded.
 // This is a safety measure for cases where go-message might not automatically decode it.
 func decodeQuotedPrintableIfNeeded(content []byte) []byte {
 	// Quick check: if content doesn't contain "=3D" or "=\n" patterns, it's likely not QP-encoded
-	contentStr := string(content)
-	if !strings.Contains(contentStr, "=3D") && !strings.Contains(contentStr, "=\n") && !strings.Contains(contentStr, "=\r\n") {
+	if !bytes.Contains(content, []byte("=3D")) && !bytes.Contains(content, []byte("=\n")) && !bytes.Contains(content, []byte("=\r\n")) {
 		return content
 	}
 
@@ -185,16 +203,14 @@ func extractCharsetFromHTML(html []byte) string {
 		Msg("Searching for charset in HTML")
 
 	// Pattern 1: <meta charset="...">
-	re1 := regexp.MustCompile(`(?i)<meta[^>]+charset=["']?([^"'\s>]+)`)
-	if match := re1.FindSubmatch(searchBytes); len(match) > 1 {
+	if match := metaCharsetRe.FindSubmatch(searchBytes); len(match) > 1 {
 		charset := string(match[1])
 		log.Debug().Str("charset", charset).Msg("Found charset via meta charset attribute")
 		return charset
 	}
 
 	// Pattern 2: <meta http-equiv="Content-Type" content="text/html; charset=...">
-	re2 := regexp.MustCompile(`(?i)<meta[^>]+content=["'][^"']*charset=([^"'\s;]+)`)
-	if match := re2.FindSubmatch(searchBytes); len(match) > 1 {
+	if match := metaHTTPequivCharsetRe.FindSubmatch(searchBytes); len(match) > 1 {
 		charset := string(match[1])
 		log.Debug().Str("charset", charset).Msg("Found charset via meta http-equiv")
 		return charset
@@ -210,22 +226,7 @@ func decodeMIMEWord(s string) string {
 	if s == "" {
 		return s
 	}
-	// Use mime.WordDecoder with charset fallback support
-	dec := &mime.WordDecoder{
-		CharsetReader: func(charsetName string, r io.Reader) (io.Reader, error) {
-			// First try the go-message charset package
-			if reader, err := msgcharset.Reader(charsetName, r); err == nil {
-				return reader, nil
-			}
-			// Fall back to htmlindex for broader charset support (GB2312, GBK, Big5, etc.)
-			enc, err := htmlindex.Get(charsetName)
-			if err != nil {
-				return nil, fmt.Errorf("unknown charset: %s", charsetName)
-			}
-			return enc.NewDecoder().Reader(r), nil
-		},
-	}
-	decoded, err := dec.DecodeHeader(s)
+	decoded, err := sharedWordDecoder.DecodeHeader(s)
 	if err != nil {
 		// If decoding fails, return original string
 		return s

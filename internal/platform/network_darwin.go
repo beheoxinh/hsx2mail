@@ -63,11 +63,16 @@ type DarwinNetworkMonitor struct {
 }
 
 // package-level singleton so the C callback can reach the Go instance
-var darwinNetMon *DarwinNetworkMonitor
+var (
+	darwinNetMonMu sync.RWMutex
+	darwinNetMon   *DarwinNetworkMonitor
+)
 
 //export goNetworkStatusCallback
 func goNetworkStatusCallback(connected C.int) {
+	darwinNetMonMu.RLock()
 	mon := darwinNetMon
+	darwinNetMonMu.RUnlock()
 	if mon == nil {
 		return
 	}
@@ -88,12 +93,16 @@ func NewNetworkMonitor() NetworkMonitor {
 func (m *DarwinNetworkMonitor) Start(ctx context.Context) error {
 	log := logging.WithComponent("network-monitor")
 
+	m.mu.Lock()
 	if m.running {
+		m.mu.Unlock()
 		return nil
 	}
-
+	darwinNetMonMu.Lock()
 	darwinNetMon = m
+	darwinNetMonMu.Unlock()
 	m.running = true
+	m.mu.Unlock()
 
 	// NWPathMonitor fires the update handler immediately with current state
 	C.startNetworkMonitor()
@@ -186,13 +195,20 @@ func (m *DarwinNetworkMonitor) Invalidate() {
 func (m *DarwinNetworkMonitor) Stop() error {
 	log := logging.WithComponent("network-monitor")
 
+	m.mu.Lock()
 	if !m.running {
+		m.mu.Unlock()
 		return nil
 	}
-
 	m.running = false
+	m.mu.Unlock()
+
 	C.stopNetworkMonitor()
-	darwinNetMon = nil
+	darwinNetMonMu.Lock()
+	if darwinNetMon == m {
+		darwinNetMon = nil
+	}
+	darwinNetMonMu.Unlock()
 
 	log.Info().Msg("Network monitor stopped (macOS)")
 	return nil

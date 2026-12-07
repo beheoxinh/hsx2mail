@@ -594,3 +594,48 @@ func TestMigration31_DuplicateCardDAVEmailDoesNotFailMigration(t *testing.T) {
 		t.Fatalf("want 1 deduped contact_emails row, got %d", n)
 	}
 }
+
+func TestMaintainStorage_EnablesIncrementalAutoVacuumAndReclaimsFreelist(t *testing.T) {
+	db := openTestDB(t)
+
+	// Explicitly revert auto_vacuum to NONE (0) + VACUUM so we simulate a
+	// legacy database with dead freelist pages.
+	if _, err := db.Exec(`PRAGMA auto_vacuum = NONE; VACUUM;`); err != nil {
+		t.Fatalf("reset auto_vacuum: %v", err)
+	}
+	if _, err := db.Exec(`
+		WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 2000)
+		INSERT INTO settings (key, value) SELECT 'bulk-' || x, printf('%.*c', 500, 'x') FROM cnt
+	`); err != nil {
+		t.Fatalf("seed bulk rows: %v", err)
+	}
+	if _, err := db.Exec(`DELETE FROM settings WHERE key LIKE 'bulk-%'`); err != nil {
+		t.Fatalf("delete bulk rows: %v", err)
+	}
+
+	var freelistBefore int
+	if err := db.QueryRow(`PRAGMA freelist_count`).Scan(&freelistBefore); err != nil {
+		t.Fatalf("freelist_count before: %v", err)
+	}
+	if freelistBefore == 0 {
+		t.Fatalf("expected non-zero freelist before MaintainStorage")
+	}
+
+	if err := db.MaintainStorage(); err != nil {
+		t.Fatalf("MaintainStorage: %v", err)
+	}
+
+	var autoVacuum, freelistAfter int
+	if err := db.QueryRow(`PRAGMA auto_vacuum`).Scan(&autoVacuum); err != nil {
+		t.Fatalf("auto_vacuum after: %v", err)
+	}
+	if err := db.QueryRow(`PRAGMA freelist_count`).Scan(&freelistAfter); err != nil {
+		t.Fatalf("freelist_count after: %v", err)
+	}
+	if autoVacuum != 2 {
+		t.Errorf("auto_vacuum = %d, want 2 (INCREMENTAL)", autoVacuum)
+	}
+	if freelistAfter != 0 {
+		t.Errorf("freelist_count after MaintainStorage = %d, want 0", freelistAfter)
+	}
+}

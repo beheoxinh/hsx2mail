@@ -126,7 +126,7 @@
   let sending = $state(false)
   let poppingOut = $state(false)  // Pop-out in progress
   let editorElement = $state<HTMLElement | null>(null)
-  let editor = $state<Editor | null>(null)
+  let editor = $state.raw<Editor | null>(null)
 
   // Track In-Reply-To and References for threading
   let inReplyTo = $state<string | undefined>(undefined)
@@ -214,13 +214,24 @@
     checkRecipientCertsDebounced(allEmails)
   })
 
+  let composerDestroyed = false
   let certCheckTimeout: ReturnType<typeof setTimeout> | null = null
+  let certCheckGen = 0
+  let mountFocusTimeout: ReturnType<typeof setTimeout> | null = null
+  let inlineImagesTimeout: ReturnType<typeof setTimeout> | null = null
+
   function checkRecipientCertsDebounced(emails: string[]) {
     if (certCheckTimeout) clearTimeout(certCheckTimeout)
+    const gen = ++certCheckGen
     certCheckTimeout = setTimeout(async () => {
+      certCheckTimeout = null
+      if (composerDestroyed || gen !== certCheckGen) return
       try {
-        recipientCertStatus = await api.checkRecipientCerts(emails)
+        const res = await api.checkRecipientCerts(emails)
+        if (composerDestroyed || gen !== certCheckGen) return
+        recipientCertStatus = res
       } catch (err) {
+        if (composerDestroyed || gen !== certCheckGen) return
         console.error('Failed to check recipient certs:', err)
       }
     }, 300)
@@ -237,23 +248,32 @@
   })
 
   let pgpKeyCheckTimeout: ReturnType<typeof setTimeout> | null = null
+  let pgpKeyCheckGen = 0
   function checkRecipientPGPKeysDebounced(emails: string[]) {
     if (pgpKeyCheckTimeout) clearTimeout(pgpKeyCheckTimeout)
+    const gen = ++pgpKeyCheckGen
     pgpKeyCheckTimeout = setTimeout(async () => {
+      pgpKeyCheckTimeout = null
+      if (composerDestroyed || gen !== pgpKeyCheckGen) return
       try {
-        recipientPGPKeyStatus = await api.checkRecipientPGPKeys(emails)
+        const initialStatus = await api.checkRecipientPGPKeys(emails)
+        if (composerDestroyed || gen !== pgpKeyCheckGen) return
+        recipientPGPKeyStatus = initialStatus
 
         // Auto-discover missing keys via unified WKD+HKP lookup
-        const missingEmails = emails.filter(e => !recipientPGPKeyStatus[e])
+        const missingEmails = emails.filter(e => !initialStatus[e])
         for (const email of missingEmails) {
+          if (composerDestroyed || gen !== pgpKeyCheckGen) return
           try {
             const armored = await api.lookupPGPKey(email)
+            if (composerDestroyed || gen !== pgpKeyCheckGen) return
             if (armored) {
               recipientPGPKeyStatus = { ...recipientPGPKeyStatus, [email]: true }
             }
           } catch { /* silent — lookup failure is not an error for the user */ }
         }
       } catch (err) {
+        if (composerDestroyed || gen !== pgpKeyCheckGen) return
         console.error('Failed to check recipient PGP keys:', err)
       }
     }, 300)
@@ -805,7 +825,9 @@
     // Append signature for the selected identity (after editor is ready)
     // Only if signature doesn't already exist in content (e.g., from loaded draft)
     // Then focus the To field once everything is initialized
-    setTimeout(() => {
+    mountFocusTimeout = setTimeout(() => {
+      mountFocusTimeout = null
+      if (composerDestroyed) return
       const identity = identities.find(i => i.id === selectedIdentityId)
       if (identity) {
         const content = editor?.getHTML() || ''
@@ -993,13 +1015,33 @@
   }
 
 onDestroy(() => {
+  composerDestroyed = true
+  certCheckGen++
+  pgpKeyCheckGen++
   // Unsubscribe from draft sync event
   if (unsubscribeDraftSync) {
     unsubscribeDraftSync()
   }
-  // Clear any pending save timeout
+  // Clear any pending save or background check timeouts
   if (saveTimeoutId) {
     clearTimeout(saveTimeoutId)
+    saveTimeoutId = null
+  }
+  if (certCheckTimeout) {
+    clearTimeout(certCheckTimeout)
+    certCheckTimeout = null
+  }
+  if (pgpKeyCheckTimeout) {
+    clearTimeout(pgpKeyCheckTimeout)
+    pgpKeyCheckTimeout = null
+  }
+  if (mountFocusTimeout) {
+    clearTimeout(mountFocusTimeout)
+    mountFocusTimeout = null
+  }
+  if (inlineImagesTimeout) {
+    clearTimeout(inlineImagesTimeout)
+    inlineImagesTimeout = null
   }
   editor?.destroy()
 })
@@ -1115,7 +1157,11 @@ onDestroy(() => {
       const senderEmail = ((initialMessage.from as any)?.address || (initialMessage.from as any)?.email || '').toLowerCase()
       if (getAlwaysLoadImages() || imagesLoaded || (senderEmail && isImageAllowedSync(senderEmail))) {
         // Use setTimeout to ensure editor has rendered the content first
-        setTimeout(() => loadComposerImages(), 0)
+        if (inlineImagesTimeout) clearTimeout(inlineImagesTimeout)
+        inlineImagesTimeout = setTimeout(() => {
+          inlineImagesTimeout = null
+          if (!composerDestroyed) loadComposerImages()
+        }, 0)
       }
     }
 

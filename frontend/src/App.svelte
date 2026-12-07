@@ -2,7 +2,7 @@
   // Load offline icon data before anything else
   import './lib/iconify-offline'
 
-  import { onMount, untrack } from 'svelte'
+  import { onMount, onDestroy, untrack } from 'svelte'
   import TitleBar from './lib/components/common/TitleBar.svelte'
   import Sidebar from './lib/components/sidebar/Sidebar.svelte'
   import MessageList from './lib/components/list/MessageList.svelte'
@@ -290,9 +290,36 @@
     return searchTree(acc.folders)
   }
 
+  let appDestroyed = false
+  const mountCleanups: (() => void)[] = []
+  let resizeRafId: number | null = null
+  let pendingResizeX = 0
+
+  function trackCleanup(unsub: unknown) {
+    if (typeof unsub === 'function') {
+      if (appDestroyed) {
+        ;(unsub as () => void)()
+      } else {
+        mountCleanups.push(unsub as () => void)
+      }
+    }
+  }
+
+  onDestroy(() => {
+    appDestroyed = true
+    if (resizeRafId !== null) {
+      cancelAnimationFrame(resizeRafId)
+      resizeRafId = null
+    }
+    for (const cleanup of mountCleanups) {
+      cleanup()
+    }
+    mountCleanups.length = 0
+  })
+
   onMount(async () => {
     // Listen for notification click events from backend
-    EventsOn('notification:clicked', (data: { accountId: string; folderId: string; threadId: string }) => {
+    trackCleanup(EventsOn('notification:clicked', (data: { accountId: string; folderId: string; threadId: string }) => {
       // Find folder info for display
       const folderInfo = findFolderById(data.accountId, data.folderId)
 
@@ -328,56 +355,56 @@
         selectedConversationAccountId: data.accountId,
         selectedConversationFolderId: data.folderId,
       })
-    })
+    }))
 
     // Generic extension-routed notification clicks. The host switches the
     // rail tab here AND stashes the path in a pending-deep-link buffer.
     // The target extension's pane drains the buffer on mount (it isn't
     // mounted yet at the moment we set the tab). Extension-specific path
     // parsing lives in each extension's own pane component.
-    EventsOn('extension:open', (data: { extensionId: string; path: string }) => {
+    trackCleanup(EventsOn('extension:open', (data: { extensionId: string; path: string }) => {
       if (!data.extensionId) return
       if (data.path) setPendingDeepLink(data.extensionId, data.path)
       setActiveExtension(data.extensionId)
-    })
+    }))
 
     // Listen for window show requests (from single-instance activation, notification clicks)
-    EventsOn('window:show', () => {
+    trackCleanup(EventsOn('window:show', () => {
       window.focus()
-    })
+    }))
 
     // Listen for shutdown event from backend (triggered by OS close signal)
-    EventsOn('app:shutting-down', () => {
+    trackCleanup(EventsOn('app:shutting-down', () => {
       isShuttingDown = true
-    })
+    }))
 
     // Listen for untrusted certificate events from background sync
-    EventsOn('certificate:untrusted', (data: { accountId: string; certificate: certificate.CertificateInfo }) => {
+    trackCleanup(EventsOn('certificate:untrusted', (data: { accountId: string; certificate: certificate.CertificateInfo }) => {
       // Only show if not already showing a cert dialog
       if (!showCertDialog) {
         pendingCertificate = data.certificate
         pendingCertAccountId = data.accountId
         showCertDialog = true
       }
-    })
+    }))
 
     // Listen for Flatpak filesystem permission dialog event
-    EventsOn('flatpak:filesystem-dialog', () => {
+    trackCleanup(EventsOn('flatpak:filesystem-dialog', () => {
       showFlatpakFsDialog = true
-    })
+    }))
 
     // Listen for external mailto from second instance (routed through backend)
-    EventsOn('mailto:external', (data: MailtoData) => {
+    trackCleanup(EventsOn('mailto:external', (data: MailtoData) => {
       handleMailtoData(data)
-    })
+    }))
 
     // Toast confirmation when a detached composer sends a message
-    EventsOn('composer:messageSent', () => {
+    trackCleanup(EventsOn('composer:messageSent', () => {
       addToast({
         type: 'success',
         message: $_('composer.messageSent'),
       })
-    })
+    }))
 
     // Listen for escape-iframe-focus event (from EmailBody when navigating away from iframe)
     const handleEscapeIframeFocus = () => {
@@ -385,6 +412,7 @@
       messageListContainerRef?.focus()
     }
     window.addEventListener('escape-iframe-focus', handleEscapeIframeFocus)
+    trackCleanup(() => window.removeEventListener('escape-iframe-focus', handleEscapeIframeFocus))
 
     // Load application settings (including theme mode) and apply theme
     const storedThemeMode = await loadSettings()
@@ -477,15 +505,17 @@
     }
 
     // Listen for system theme changes from backend (XDG Settings Portal)
-    EventsOn('theme:system-preference', (newTheme: string) => {
+    trackCleanup(EventsOn('theme:system-preference', (newTheme: string) => {
       handleSystemThemeEvent(newTheme)
-    })
+    }))
 
     // Listen for system theme changes via matchMedia (fallback when portal unavailable)
     const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
-    mediaQuery.addEventListener('change', (e) => {
+    const handleMediaChange = (e: MediaQueryListEvent) => {
       handleMediaQueryChange(e.matches)
-    })
+    }
+    mediaQuery.addEventListener('change', handleMediaChange)
+    trackCleanup(() => mediaQuery.removeEventListener('change', handleMediaChange))
 
     // App is fully initialized — dismiss the inline boot splash from
     // index.html. The CSS transition fades it out; we remove the element
@@ -808,15 +838,28 @@
     e.preventDefault()
   }
 
-  function handleMouseMove(e: MouseEvent) {
+  function applyResizeFrame() {
+    resizeRafId = null
     if (isResizingSidebar) {
-      sidebarWidth = Math.max(paneConstraints.sidebar.min, Math.min(paneConstraints.sidebar.max, e.clientX))
+      sidebarWidth = Math.max(paneConstraints.sidebar.min, Math.min(paneConstraints.sidebar.max, pendingResizeX))
     } else if (isResizingList) {
-      listWidth = Math.max(paneConstraints.list.min, Math.min(paneConstraints.list.max, e.clientX - sidebarWidth))
+      listWidth = Math.max(paneConstraints.list.min, Math.min(paneConstraints.list.max, pendingResizeX - sidebarWidth))
+    }
+  }
+
+  function handleMouseMove(e: MouseEvent) {
+    if (!isResizingSidebar && !isResizingList) return
+    pendingResizeX = e.clientX
+    if (resizeRafId === null) {
+      resizeRafId = requestAnimationFrame(applyResizeFrame)
     }
   }
 
   function handleMouseUp() {
+    if (resizeRafId !== null) {
+      cancelAnimationFrame(resizeRafId)
+      applyResizeFrame()
+    }
     // Save pane widths if we were resizing
     if (isResizingSidebar || isResizingList) {
       saveUIState({ sidebarWidth, listWidth })
@@ -824,6 +867,16 @@
     isResizingSidebar = false
     isResizingList = false
   }
+
+  $effect(() => {
+    if (!isResizingSidebar && !isResizingList) return
+    window.addEventListener('mousemove', handleMouseMove)
+    window.addEventListener('mouseup', handleMouseUp)
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove)
+      window.removeEventListener('mouseup', handleMouseUp)
+    }
+  })
 
   // After a synthetic contextmenu event, bits-ui mounts the portal asynchronously.
   // Poll until [role="menu"] appears, then focus the first menuitem.
@@ -1495,7 +1548,7 @@
   }
 </script>
 
-<svelte:window onmousemove={handleMouseMove} onmouseup={handleMouseUp} onkeydown={handleGlobalKeyDown} onkeyup={handleGlobalKeyUp} />
+<svelte:window onkeydown={handleGlobalKeyDown} onkeyup={handleGlobalKeyUp} />
 
 <div class="flex flex-col h-full w-full overflow-hidden bg-background">
   <!-- Custom Title Bar -->

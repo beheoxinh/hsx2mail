@@ -68,7 +68,11 @@ func (e *Engine) parseMessageBodyInternal(raw []byte, messageID string) *ParsedB
 	entity, err := gomessage.Read(reader)
 	if err != nil {
 		e.log.Debug().Err(err).Int("rawLen", len(raw)).Msg("Failed to parse message, trying as plain text")
-		result.BodyText = string(raw)
+		if fallback := e.extractPlainTextFallback(raw); fallback != "" {
+			result.BodyText = fallback
+		} else {
+			result.BodyText = string(raw)
+		}
 		return result
 	}
 
@@ -735,17 +739,15 @@ func (e *Engine) extractAttachmentMetadata(part *gomessage.Entity, messageID, co
 		IsInline:    isInline,
 	}
 
-	// Read the attachment content
+	// Stream-count non-inline attachments instead of buffering up to 10MB in memory.
 	lr := io.LimitReader(part.Body, maxPartSize)
-	content, err := io.ReadAll(lr)
-	if err != nil {
-		e.log.Debug().Err(err).Str("filename", filename).Msg("Failed to read attachment content")
-		return att
-	}
-
-	att.Size = len(content)
-
 	if isInline {
+		content, err := io.ReadAll(lr)
+		if err != nil {
+			e.log.Debug().Err(err).Str("filename", filename).Msg("Failed to read attachment content")
+			return att
+		}
+		att.Size = len(content)
 		// For inline images, store content (needed for display in email)
 		// But limit to maxInlineContentSize to prevent huge DB entries
 		if len(content) <= maxInlineContentSize {
@@ -755,9 +757,15 @@ func (e *Engine) extractAttachmentMetadata(part *gomessage.Entity, messageID, co
 			e.log.Debug().Str("filename", filename).Int("size", len(content)).Msg("Inline attachment too large, stored metadata only")
 		}
 	} else {
+		n, err := io.Copy(io.Discard, lr)
+		if err != nil {
+			e.log.Debug().Err(err).Str("filename", filename).Msg("Failed to measure attachment content")
+			return att
+		}
+		att.Size = int(n)
 		// For file attachments, we have the size but don't store content
 		// Content will be fetched on-demand when user downloads
-		e.log.Debug().Str("filename", filename).Int("size", len(content)).Msg("Extracted file attachment metadata")
+		e.log.Debug().Str("filename", filename).Int("size", att.Size).Msg("Extracted file attachment metadata")
 	}
 
 	return att
@@ -781,16 +789,18 @@ func (e *Engine) extractPlainTextFallback(raw []byte) string {
 	rawStr := string(raw)
 
 	// Find the body (after double CRLF or double LF - standard email header/body separator)
+	sepLen := 4
 	bodyStart := strings.Index(rawStr, "\r\n\r\n")
 	if bodyStart == -1 {
 		bodyStart = strings.Index(rawStr, "\n\n")
+		sepLen = 2
 	}
 	if bodyStart == -1 {
 		// No header/body separator found, can't extract safely
 		return ""
 	}
 
-	body := rawStr[bodyStart+4:]
+	body := rawStr[bodyStart+sepLen:]
 
 	// Extract printable ASCII characters as a last resort
 	// This handles cases where content might be partially encoded

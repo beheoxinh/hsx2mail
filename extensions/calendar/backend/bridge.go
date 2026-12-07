@@ -38,6 +38,7 @@ type CalendarBridge struct {
 	// call so disabled extensions contribute zero work.
 	initOnce sync.Once
 	initErr  error
+	mu       sync.Mutex
 	api      *API
 	syncer   *Syncer
 	alarms   *AlarmScheduler
@@ -138,13 +139,48 @@ func (b *CalendarBridge) ensureInit() error {
 		secrets := b.deps.Core.Storage().Secrets(extensionID)
 		auth := b.deps.Core.Auth()
 		queue := NewPendingQueue(store, secrets, auth, b.deps.Core.Events())
-		b.api = NewAPI(store, secrets, auth, queue)
-		b.syncer = NewSyncer(store, secrets, b.deps.Core.Events(), b.deps.SettingsStore, auth, queue, b.deps.Core.Log())
-		b.syncer.Start()
-		b.alarms = NewAlarmScheduler(store, b.deps.Core.Notifications(), b.deps.Core.Events(), b.deps.Core.Log())
-		b.alarms.Start(context.Background())
+		api := NewAPI(store, secrets, auth, queue)
+		syncer := NewSyncer(store, secrets, b.deps.Core.Events(), b.deps.SettingsStore, auth, queue, b.deps.Core.Log())
+		alarms := NewAlarmScheduler(store, b.deps.Core.Notifications(), b.deps.Core.Events(), b.deps.Core.Log())
+
+		b.mu.Lock()
+		b.api = api
+		b.syncer = syncer
+		b.alarms = alarms
+		b.mu.Unlock()
+
+		syncer.Start()
+		alarms.Start(context.Background())
 	})
 	return b.initErr
+}
+
+// ShutdownBridge stops the Calendar syncer and alarm scheduler and closes the
+// per-extension SQLite store. Defined as a package-level helper (rather than an
+// exported method on CalendarBridge) so it is not promoted onto *app.App or
+// exposed in Wails bindings.
+func ShutdownBridge(b *CalendarBridge) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	syncer := b.syncer
+	alarms := b.alarms
+	api := b.api
+	b.syncer = nil
+	b.alarms = nil
+	b.api = nil
+	b.mu.Unlock()
+
+	if syncer != nil {
+		syncer.Stop()
+	}
+	if alarms != nil {
+		alarms.Stop()
+	}
+	if api != nil && api.store != nil {
+		_ = api.store.Close()
+	}
 }
 
 // --- Wails-bound surface (Calendar_*) ----------------------------------------
@@ -455,14 +491,25 @@ func (b *CalendarBridge) Calendar_ListEventsInRange(calendarIDs []string, fromUn
 		return nil, nil
 	}
 
-	events, err := b.api.store.ListEventsForExpansion(visible)
+	events, err := b.api.store.ListEventsForExpansionInRange(visible, fromUnix, toUnix)
 	if err != nil {
 		return nil, err
 	}
 
+	var recurringIDs []string
+	for _, ev := range events {
+		if ev.RRuleText != "" {
+			recurringIDs = append(recurringIDs, ev.ID)
+		}
+	}
+	overridesByEvent, _ := b.api.store.ListOverridesByEventIDs(recurringIDs)
+
 	var out []EventInstance
 	for _, ev := range events {
-		overrides, _ := b.api.store.ListOverrides(ev.ID)
+		var overrides []EventOverride
+		if ev.RRuleText != "" {
+			overrides = overridesByEvent[ev.ID]
+		}
 		instances, err := ExpandInRange(ev, overrides, from, to)
 		if err != nil {
 			// Skip the bad event rather than aborting the whole query.

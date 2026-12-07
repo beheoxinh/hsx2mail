@@ -86,8 +86,8 @@ func (a *App) DownloadAttachment(attachmentID, savePath string) (string, error) 
 		}
 	}
 
-	// Get the message to find folder and UID
-	msg, err := a.messageStore.Get(att.MessageID)
+	// Get the message metadata to find folder and UID
+	msg, err := a.messageStore.GetHeader(att.MessageID)
 	if err != nil {
 		log.Error().Err(err).Str("messageID", att.MessageID).Msg("Failed to get message")
 		return "", fmt.Errorf("failed to get message: %w", err)
@@ -355,8 +355,8 @@ func (a *App) SaveAllAttachments(messageID string) (string, error) {
 		return "", nil
 	}
 
-	// Get the message to find folder and UID
-	msg, err := a.messageStore.Get(messageID)
+	// Get the message metadata to find folder and UID
+	msg, err := a.messageStore.GetHeader(messageID)
 	if err != nil {
 		return "", fmt.Errorf("failed to get message: %w", err)
 	}
@@ -370,15 +370,23 @@ func (a *App) SaveAllAttachments(messageID string) (string, error) {
 		return "", fmt.Errorf("failed to fetch message: %w", err)
 	}
 
-	// Save each attachment
+	// Save each attachment using a single MIME parse pass
 	downloader := email.NewAttachmentDownloader(a.paths.AttachmentsPath())
+	extracted, err := downloader.ExtractAllAttachments(raw)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse message attachments: %w", err)
+	}
 	savedCount := 0
 
 	for _, att := range attachments {
-		content, err := downloader.ExtractAttachmentContent(raw, att.Filename)
-		if err != nil {
-			log.Warn().Err(err).Str("filename", att.Filename).Msg("Failed to extract attachment")
-			continue
+		content, ok := extracted[att.Filename]
+		if !ok {
+			var extErr error
+			content, extErr = downloader.ExtractAttachmentContent(raw, att.Filename)
+			if extErr != nil {
+				log.Warn().Err(extErr).Str("filename", att.Filename).Msg("Failed to extract attachment")
+				continue
+			}
 		}
 
 		savePath := filepath.Join(saveDir, att.Filename)
@@ -499,6 +507,7 @@ func (a *App) DownloadEncryptedAttachment(messageID, filename, savePath string) 
 
 	// Create a temporary attachment record for SaveAttachment
 	att := &message.Attachment{
+		MessageID:   messageID,
 		Filename:    filename,
 		ContentType: "application/octet-stream",
 		Size:        len(content),
@@ -656,8 +665,8 @@ func (a *App) saveAllAttachmentsViaPortal(messageID string, attachments []*messa
 		return "", nil
 	}
 
-	// Get the message to find folder and UID
-	msg, err := a.messageStore.Get(messageID)
+	// Get the message metadata to find folder and UID
+	msg, err := a.messageStore.GetHeader(messageID)
 	if err != nil {
 		return "", fmt.Errorf("failed to get message: %w", err)
 	}
@@ -672,6 +681,10 @@ func (a *App) saveAllAttachmentsViaPortal(messageID string, attachments []*messa
 	}
 
 	downloader := email.NewAttachmentDownloader(a.paths.AttachmentsPath())
+	extracted, err := downloader.ExtractAllAttachments(raw)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse message attachments: %w", err)
+	}
 	savedCount := 0
 
 	for i, att := range attachments {
@@ -679,10 +692,14 @@ func (a *App) saveAllAttachmentsViaPortal(messageID string, attachments []*messa
 			break
 		}
 
-		content, err := downloader.ExtractAttachmentContent(raw, att.Filename)
-		if err != nil {
-			log.Warn().Err(err).Str("filename", att.Filename).Msg("Failed to extract attachment")
-			continue
+		content, ok := extracted[att.Filename]
+		if !ok {
+			var extErr error
+			content, extErr = downloader.ExtractAttachmentContent(raw, att.Filename)
+			if extErr != nil {
+				log.Warn().Err(extErr).Str("filename", att.Filename).Msg("Failed to extract attachment")
+				continue
+			}
 		}
 
 		_, err = downloader.SaveAttachment(att, content, savePaths[i])

@@ -143,11 +143,34 @@ func (c *GoogleContactsClient) Search(accessToken, query string, limit int) ([]*
 		Int("result_count", len(contacts)).
 		Msg("Google contacts search completed")
 
-	// Cache results
+	// Cache results (prune expired + evict oldest past 256-entry cap)
+	const maxGoogleCacheEntries = 256
+	now := time.Now()
 	c.cacheMu.Lock()
+	if len(c.cache) >= maxGoogleCacheEntries {
+		for k, v := range c.cache {
+			if now.After(v.expiresAt) {
+				delete(c.cache, k)
+			}
+		}
+		for len(c.cache) >= maxGoogleCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range c.cache {
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(c.cache, oldestKey)
+		}
+	}
 	c.cache[cacheKey] = cachedGoogleResult{
 		contacts:  contacts,
-		expiresAt: time.Now().Add(c.cacheTTL),
+		expiresAt: now.Add(c.cacheTTL),
 	}
 	c.cacheMu.Unlock()
 

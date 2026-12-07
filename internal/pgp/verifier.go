@@ -7,6 +7,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"strings"
+	"sync"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/beheoxinh/hsx2mail/internal/crypto"
@@ -15,8 +16,11 @@ import (
 
 // Verifier handles PGP/MIME signature verification
 type Verifier struct {
-	store *Store
-	log   zerolog.Logger
+	store         *Store
+	log           zerolog.Logger
+	keyringMu     sync.RWMutex
+	cachedVersion uint64
+	cachedKeyring openpgp.EntityList
 }
 
 // NewVerifier creates a new PGP verifier
@@ -233,21 +237,32 @@ func (v *Verifier) verifyMultipartSigned(raw []byte, params map[string]string, s
 	}, signedContent
 }
 
-// buildKeyring creates an openpgp.EntityList from all known keys
+// buildKeyring returns a cached openpgp.EntityList from all known sender keys,
+// rebuilding only when pgp.Store mutates.
 func (v *Verifier) buildKeyring() (openpgp.EntityList, error) {
-	var keyring openpgp.EntityList
+	version := v.store.Version()
+	v.keyringMu.RLock()
+	if v.cachedKeyring != nil && v.cachedVersion == version {
+		kr := v.cachedKeyring
+		v.keyringMu.RUnlock()
+		return kr, nil
+	}
+	v.keyringMu.RUnlock()
 
-	// Add all sender keys
-	senderKeys, err := v.store.ListAllSenderKeys()
+	v.keyringMu.Lock()
+	defer v.keyringMu.Unlock()
+	version = v.store.Version()
+	if v.cachedKeyring != nil && v.cachedVersion == version {
+		return v.cachedKeyring, nil
+	}
+
+	armoreds, err := v.store.GetAllSenderKeyArmoreds()
 	if err != nil {
 		return nil, fmt.Errorf("failed to list sender keys: %w", err)
 	}
 
-	for _, sk := range senderKeys {
-		armored, getErr := v.store.GetSenderKeyArmored(sk.ID)
-		if getErr != nil {
-			continue
-		}
+	var keyring openpgp.EntityList
+	for _, armored := range armoreds {
 		entities, parseErr := ParseArmoredKey(armored)
 		if parseErr != nil {
 			continue
@@ -255,6 +270,8 @@ func (v *Verifier) buildKeyring() (openpgp.EntityList, error) {
 		keyring = append(keyring, entities...)
 	}
 
+	v.cachedKeyring = keyring
+	v.cachedVersion = version
 	return keyring, nil
 }
 

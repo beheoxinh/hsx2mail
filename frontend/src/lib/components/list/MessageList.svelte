@@ -16,14 +16,14 @@
   // @ts-ignore - wailsjs path
   import { message } from '../../../../wailsjs/go/models'
   // @ts-ignore - wailsjs runtime
-  import { EventsOn, EventsOff } from '../../../../wailsjs/runtime/runtime'
+  import { EventsOn } from '../../../../wailsjs/runtime/runtime'
   import { clearReadPending, setFolderIdResolver } from '$lib/stores/readStatus.svelte'
   import type { MessageListSortOrder } from '$lib/stores/settings.svelte'
   import { getMessageListDensity, getMessageListSortOrder, setMessageListSortOrder, getShowMessageListProfilePics } from '$lib/stores/settings.svelte'
   import { contactPhotos } from '$lib/stores/contactPhotos.svelte'
   import { accountStore } from '$lib/stores/accounts.svelte'
   import { getLayoutMode, hideViewer } from '$lib/stores/layout.svelte'
-  import { isDialogGuardActive } from '$lib/stores/dialogGuard'
+  import { isDialogGuardActive, onDialogGuardEmpty } from '$lib/stores/dialogGuard'
 
   interface Props {
     accountId?: string | null
@@ -173,6 +173,14 @@
     }, 300)
   }
 
+  const cleanupFns: (() => void)[] = []
+  let searchFocusTimer: ReturnType<typeof setTimeout> | null = null
+  let restoreScrollRafId: number | null = null
+
+  function trackEvent(unsub: unknown) {
+    if (typeof unsub === 'function') cleanupFns.push(unsub as () => void)
+  }
+
   // Listen for folder sync events from backend
   onMount(() => {
     window.addEventListener('message-list-select-all', onSelectAllRequest)
@@ -188,32 +196,36 @@
       return null
     })
 
-    EventsOn('folder:synced', (data: { accountId: string; folderId: string }) => {
+    trackEvent(EventsOn('folder:synced', (data: { accountId: string; folderId: string }) => {
       // Reload if this is the current folder, or unified inbox when an inbox folder synced
       if ((isUnifiedView && isInboxFolder(data.accountId, data.folderId)) || (!isUnifiedView && accountId && folderId && data.accountId === accountId && data.folderId === folderId)) {
         scheduleReload()
       }
-    })
+    }))
 
     // Listen for messages:updated events (e.g., from IDLE push notifications)
-    EventsOn('messages:updated', (data: { accountId: string; folderId: string }) => {
+    trackEvent(EventsOn('messages:updated', (data: { accountId: string; folderId: string }) => {
       // Reload if this is the current folder, or unified inbox when an inbox folder updated
       if ((isUnifiedView && isInboxFolder(data.accountId, data.folderId)) || (!isUnifiedView && accountId && folderId && data.accountId === accountId && data.folderId === folderId)) {
         scheduleReload()
       }
-    })
+    }))
 
     // Listen for message read-state changes. Star changes ride their own
     // `messages:starredChanged` event and don't affect unread counts here.
-    EventsOn('messages:readChanged', (data: { messageIds: string[], isRead: boolean }) => {
+    trackEvent(EventsOn('messages:readChanged', (data: { messageIds: string[], isRead: boolean }) => {
       // The backend confirmed the flip — drop the optimistic overlay so rows
       // stop showing the spinner and follow the real DB state from here on.
       clearReadPending(data.messageIds)
 
       // Update conversations locally instead of reloading from DB
+      const changedIds = new Set(data.messageIds)
       let anyUpdated = false
       for (const c of conversations) {
-        const affectedCount = (c.messageIds || []).filter(id => data.messageIds.includes(id)).length
+        let affectedCount = 0
+        for (const id of c.messageIds || []) {
+          if (changedIds.has(id)) affectedCount++
+        }
         if (affectedCount > 0) {
           anyUpdated = true
           const delta = data.isRead ? -affectedCount : affectedCount
@@ -229,28 +241,28 @@
       if (loading) {
         pendingFlagChanges.push({ messageIds: data.messageIds, isRead: data.isRead })
       }
-    })
+    }))
 
     // Listen for FTS indexing progress
-    EventsOn('fts:progress', (data: { folderId: string; indexed: number; total: number; percentage: number }) => {
+    trackEvent(EventsOn('fts:progress', (data: { folderId: string; indexed: number; total: number; percentage: number }) => {
       if (folderId && data.folderId === folderId) {
         indexProgress = data.percentage
         indexComplete = false
         isIndexing = true
       }
-    })
+    }))
 
     // Listen for FTS indexing completion
-    EventsOn('fts:complete', (data: { folderId: string }) => {
+    trackEvent(EventsOn('fts:complete', (data: { folderId: string }) => {
       if (folderId && data.folderId === folderId) {
         indexComplete = true
         isIndexing = false
         indexProgress = 100
       }
-    })
+    }))
 
     // Listen for FTS indexing status changes
-    EventsOn('fts:indexing', (data: { status: string }) => {
+    trackEvent(EventsOn('fts:indexing', (data: { status: string }) => {
       switch (data.status) {
         case 'completed':
           indexComplete = true
@@ -260,35 +272,30 @@
           isIndexing = true
           break
       }
-    })
+    }))
 
     // Check initial FTS index status for current folder
     checkFTSIndexStatus()
 
-    // Flush deferred reloads once dialogs close
-    dialogGuardInterval = setInterval(() => {
+    // Flush deferred reloads immediately when all dialogs close (no polling timer)
+    cleanupFns.push(onDialogGuardEmpty(() => {
       if (pendingReload && !isDialogGuardActive()) {
         pendingReload = false
         scheduleReload()
       }
-    }, 500)
+    }))
   })
-
-  let dialogGuardInterval: ReturnType<typeof setInterval> | null = null
 
   onDestroy(() => {
     window.removeEventListener('message-list-select-all', onSelectAllRequest)
-    EventsOff('folder:synced')
-    EventsOff('messages:updated')
-    EventsOff('messages:readChanged')
-    EventsOff('fts:progress')
-    EventsOff('fts:complete')
-    EventsOff('fts:indexing')
+    for (const cleanup of cleanupFns) cleanup()
+    cleanupFns.length = 0
     setFolderIdResolver(null)
     if (reloadTimer) clearTimeout(reloadTimer)
     if (syncReloadTimer) clearTimeout(syncReloadTimer)
     if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
-    if (dialogGuardInterval) clearInterval(dialogGuardInterval)
+    if (searchFocusTimer) clearTimeout(searchFocusTimer)
+    if (restoreScrollRafId !== null) cancelAnimationFrame(restoreScrollRafId)
   })
 
   // Check FTS index status for current folder
@@ -375,29 +382,37 @@
     }
   })
 
-  // Compute selected message IDs from all checked conversations (for multi-select context menu)
-  // Check both conversations and searchResults since selections can span both
-  // Use Set to deduplicate in case same conversation appears in both arrays
-  const selectedMessageIds = $derived(
-    [...new Set(
-      [...conversations, ...searchResults]
-        .filter((c) => checkedThreadIds.has(c.threadId))
-        .flatMap((c: any) => c.messageIds || c.messages?.map((m: any) => m.id) || [])
-    )]
-  )
+  const EMPTY_SELECTED_IDS: string[] = []
 
-  // Aggregated star/read state for multi-select context menu
-  // Show "Star" if any selected is unstarred, show "Mark as Read" if any selected is unread
-  const selectedHasUnstarred = $derived(
-    [...conversations, ...searchResults]
-      .filter((c) => checkedThreadIds.has(c.threadId))
-      .some((c: any) => !c.isStarred)
-  )
-  const selectedHasUnread = $derived(
-    [...conversations, ...searchResults]
-      .filter((c) => checkedThreadIds.has(c.threadId))
-      .some((c: any) => (c.unreadCount || 0) > 0)
-  )
+  // Compute selected message IDs + aggregated star/read state in one pass;
+  // short-circuit with a shared constant when nothing is checked so row props
+  // keep referential stability across unrelated list reloads.
+  const selectedSummary = $derived.by(() => {
+    if (checkedThreadIds.size === 0) {
+      return { ids: EMPTY_SELECTED_IDS, hasUnstarred: false, hasUnread: false }
+    }
+    const idSet = new Set<string>()
+    let hasUnstarred = false
+    let hasUnread = false
+    for (const list of [conversations, searchResults, serverSearchResults]) {
+      for (const c of list as any[]) {
+        if (!checkedThreadIds.has(c.threadId)) continue
+        const msgIds: string[] = c.messageIds || c.messages?.map((m: any) => m.id) || []
+        for (const id of msgIds) idSet.add(id)
+        if (!c.isStarred) hasUnstarred = true
+        if ((c.unreadCount || 0) > 0) hasUnread = true
+      }
+    }
+    return {
+      ids: idSet.size > 0 ? [...idSet] : EMPTY_SELECTED_IDS,
+      hasUnstarred,
+      hasUnread,
+    }
+  })
+
+  const selectedMessageIds = $derived(selectedSummary.ids)
+  const selectedHasUnstarred = $derived(selectedSummary.hasUnstarred)
+  const selectedHasUnread = $derived(selectedSummary.hasUnread)
 
   // Clear multi-select (called when right-clicking on unchecked row)
   function clearSelection() {
@@ -452,10 +467,12 @@
       // This fixes the race where MarkAsRead fires before the new array is ready.
       if (pendingFlagChanges.length > 0) {
         for (const change of pendingFlagChanges) {
+          const changedIds = new Set(change.messageIds)
           for (const c of conversations) {
-            const affectedCount = (c.messageIds || []).filter(
-              (id: string) => change.messageIds.includes(id)
-            ).length
+            let affectedCount = 0
+            for (const id of c.messageIds || []) {
+              if (changedIds.has(id)) affectedCount++
+            }
             if (affectedCount > 0) {
               const delta = change.isRead ? -affectedCount : affectedCount
               c.unreadCount = Math.max(0, (c.unreadCount || 0) + delta)
@@ -762,7 +779,8 @@
     showSearch = !showSearch
     if (showSearch) {
       // Focus input after it appears
-      setTimeout(() => searchInputRef?.focus(), 50)
+      if (searchFocusTimer) clearTimeout(searchFocusTimer)
+      searchFocusTimer = setTimeout(() => { searchFocusTimer = null; searchInputRef?.focus() }, 50)
       return
     }
     clearSearch()
@@ -914,7 +932,9 @@
       performSearch().then(() => {
         // Restore scroll position
         if (listContainerRef) {
-          requestAnimationFrame(() => {
+          if (restoreScrollRafId !== null) cancelAnimationFrame(restoreScrollRafId)
+          restoreScrollRafId = requestAnimationFrame(() => {
+            restoreScrollRafId = null
             listContainerRef!.scrollTop = scrollTop
           })
         }
@@ -952,7 +972,9 @@
     loadConversations(totalLoaded).then(() => {
       // Restore scroll position
       if (listContainerRef) {
-        requestAnimationFrame(() => {
+        if (restoreScrollRafId !== null) cancelAnimationFrame(restoreScrollRafId)
+        restoreScrollRafId = requestAnimationFrame(() => {
+          restoreScrollRafId = null
           listContainerRef!.scrollTop = scrollTop
         })
       }
@@ -1116,7 +1138,8 @@
     switch (true) {
       case !showSearch:
         showSearch = true
-        setTimeout(() => searchInputRef?.focus(), 50)
+        if (searchFocusTimer) clearTimeout(searchFocusTimer)
+        searchFocusTimer = setTimeout(() => { searchFocusTimer = null; searchInputRef?.focus() }, 50)
         break
       case document.activeElement !== searchInputRef:
         searchInputRef?.focus()
@@ -1402,16 +1425,25 @@
     getScrollElement: () => listContainerRef,
     count: 0,
     estimateSize: () => ROW_HEIGHT_ESTIMATE[getMessageListDensity()] ?? 96,
-    getItemKey: (index) => convRowKey(conversations[index]),
+    getItemKey: (index) => {
+      if (isSearchMode) {
+        const list = serverSearchMode ? serverSearchResults : searchResults
+        const item = list[index]
+        return item ? `${serverSearchMode ? 'srv' : 'loc'}-${item.threadId}-${index}` : `missing-search-${index}`
+      }
+      return convRowKey(conversations[index])
+    },
     overscan: 8,
   })
 
-  // The virtualizer only owns the conversation branch; search results render
-  // their own (non-virtualized) list, so the count drops to 0 while searching.
-  const virtualCount = $derived(isSearchMode ? 0 : conversations.length)
+  // Drive the virtualizer from whichever list is active (conversations, local
+  // search results, or server search results) so large search results don't
+  // flood the DOM.
+  const virtualCount = $derived(activeList.length)
 
   $effect.pre(() => {
-    const signature = `${listContainerRef ? 1 : 0}:${virtualCount}`
+    const mode = isSearchMode ? (serverSearchMode ? 'srv' : 'loc') : 'conv'
+    const signature = `${mode}:${listContainerRef ? 1 : 0}:${virtualCount}`
     if (signature === virtualizerSignature) return
     virtualizerSignature = signature
     $rowVirtualizer.setOptions({ count: virtualCount })
@@ -1456,27 +1488,13 @@
 
   function findRowElement(index: number): HTMLElement | null {
     if (!listContainerRef) return null
-    if (!isSearchMode) {
-      return listContainerRef.querySelector<HTMLElement>(`[data-index="${index}"]`)
-    }
-    const rows = listContainerRef.querySelectorAll<HTMLElement>('[data-conversation-row]')
-    return rows[index] ?? null
+    return listContainerRef.querySelector<HTMLElement>(`[data-index="${index}"]`)
   }
 
-  // Scroll to a specific index in the list
+  // Scroll to a specific index in the active virtualized list
   function scrollToIndex(index: number) {
-    // Conversation rows are virtualized: scroll the virtualizer so rows that
-    // are not yet mounted get positioned correctly instead of the live DOM.
-    if (!isSearchMode) {
+    if (listContainerRef) {
       $rowVirtualizer.scrollToIndex(index, { align: 'auto', behavior: 'smooth' })
-      return
-    }
-    if (!listContainerRef) return
-
-    const rows = listContainerRef.querySelectorAll('[data-conversation-row]')
-    const row = rows[index] as HTMLElement | undefined
-    if (row) {
-      row.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
     }
   }
 </script>
@@ -1775,37 +1793,41 @@
               {$_('search.localSearch')}
             </button>
           </div>
-          {#each serverSearchResults as result, index (result.threadId + '-' + index)}
-            {@const resultAccountId = result.accountId || accountId}
-            {@const resultFolderId = result.folderId || folderId}
-            <!--
-              The wrapper carries the same addressing attributes as a
-              virtualized row. Without them findRowElement() and the
-              scrollToIndex() fallback query an empty NodeList in search mode,
-              so keyboard navigation and "select the next result after a
-              delete" silently did nothing while searching.
-            -->
-            <div data-conversation-row data-index={index}>
-              <ConversationRow
-              conversation={result}
-              density={getMessageListDensity()}
-              selected={selectedThreadId === result.threadId}
-              checked={checkedThreadIds.has(result.threadId)}
-              accountId={resultAccountId}
-              folderId={resultFolderId}
-              {folderType}
-              {selectedMessageIds}
-              selectedIsStarred={!selectedHasUnstarred}
-              selectedIsRead={!selectedHasUnread}
-              isNonLocal={result._isLocal === false}
-              onSelect={(e) => selectConversation(result.threadId, index, e)}
-              onCheck={(checked, e) => handleCheck(result.threadId, checked, index, e)}
-              onClearSelection={clearSelection}
-                onActionComplete={handleActionComplete}
-                {onReply}
-              />
-            </div>
-          {/each}
+          <div style="height: {virtualSize}px; position: relative; width: 100%">
+            {#each virtualRows as row (row.key)}
+              {@const result = serverSearchResults[row.index]}
+              {#if result}
+                {@const resultAccountId = result.accountId || accountId}
+                {@const resultFolderId = result.folderId || folderId}
+                <div
+                  data-conversation-row
+                  data-index={row.index}
+                  use:measureRow
+                  class="absolute top-0 left-0 w-full"
+                  style="transform: translateY({row.start}px)"
+                >
+                  <ConversationRow
+                    conversation={result}
+                    density={getMessageListDensity()}
+                    selected={selectedThreadId === result.threadId}
+                    checked={checkedThreadIds.has(result.threadId)}
+                    accountId={resultAccountId}
+                    folderId={resultFolderId}
+                    {folderType}
+                    {selectedMessageIds}
+                    selectedIsStarred={!selectedHasUnstarred}
+                    selectedIsRead={!selectedHasUnread}
+                    isNonLocal={result._isLocal === false}
+                    onSelect={(e) => selectConversation(result.threadId, row.index, e)}
+                    onCheck={(checked, e) => handleCheck(result.threadId, checked, row.index, e)}
+                    onClearSelection={clearSelection}
+                    onActionComplete={handleActionComplete}
+                    {onReply}
+                  />
+                </div>
+              {/if}
+            {/each}
+          </div>
 
           <!-- Show all results button (when results are capped) -->
           {#if serverSearchCount < serverSearchTotalCount}
@@ -1850,37 +1872,50 @@
             </button>
           {/if}
         </div>
-        {#each searchResults as result, index (result.threadId + '-' + index)}
-          {@const resultAccountId = result.accountId || accountId}
-          {@const resultFolderId = result.folderId || folderId}
-          {@const resultAccountColor = result.accountColor || ''}
-          {@const resultAccountName = result.accountName || ''}
-          <ConversationRow
-            conversation={result}
-            density={getMessageListDensity()}
-            selected={selectedThreadId === result.threadId}
-            checked={checkedThreadIds.has(result.threadId)}
-            accountId={isUnifiedView ? resultAccountId : accountId!}
-            folderId={isUnifiedView ? resultFolderId : folderId!}
-            {folderType}
-            {selectedMessageIds}
-            selectedIsStarred={!selectedHasUnstarred}
-            selectedIsRead={!selectedHasUnread}
-            showAccountIndicator={isUnifiedView}
-            accountColor={resultAccountColor}
-            accountName={resultAccountName}
-            highlightedSubject={result.highlightedSubject}
-            highlightedSnippet={result.highlightedSnippet}
-            highlightedFromName={result.highlightedFromName}
-            searchFolderName={result.folderName}
-            searchFolderType={result.folderType}
-            onSelect={(e) => selectConversation(result.threadId, index, e)}
-            onCheck={(checked, e) => handleCheck(result.threadId, checked, index, e)}
-            onClearSelection={clearSelection}
-            onActionComplete={handleActionComplete}
-            {onReply}
-          />
-        {/each}
+        <div style="height: {virtualSize}px; position: relative; width: 100%">
+          {#each virtualRows as row (row.key)}
+            {@const result = searchResults[row.index]}
+            {#if result}
+              {@const resultAccountId = result.accountId || accountId}
+              {@const resultFolderId = result.folderId || folderId}
+              {@const resultAccountColor = result.accountColor || ''}
+              {@const resultAccountName = result.accountName || ''}
+              <div
+                data-conversation-row
+                data-index={row.index}
+                use:measureRow
+                class="absolute top-0 left-0 w-full"
+                style="transform: translateY({row.start}px)"
+              >
+                <ConversationRow
+                  conversation={result}
+                  density={getMessageListDensity()}
+                  selected={selectedThreadId === result.threadId}
+                  checked={checkedThreadIds.has(result.threadId)}
+                  accountId={isUnifiedView ? resultAccountId : accountId!}
+                  folderId={isUnifiedView ? resultFolderId : folderId!}
+                  {folderType}
+                  {selectedMessageIds}
+                  selectedIsStarred={!selectedHasUnstarred}
+                  selectedIsRead={!selectedHasUnread}
+                  showAccountIndicator={isUnifiedView}
+                  accountColor={resultAccountColor}
+                  accountName={resultAccountName}
+                  highlightedSubject={result.highlightedSubject}
+                  highlightedSnippet={result.highlightedSnippet}
+                  highlightedFromName={result.highlightedFromName}
+                  searchFolderName={result.folderName}
+                  searchFolderType={result.folderType}
+                  onSelect={(e) => selectConversation(result.threadId, row.index, e)}
+                  onCheck={(checked, e) => handleCheck(result.threadId, checked, row.index, e)}
+                  onClearSelection={clearSelection}
+                  onActionComplete={handleActionComplete}
+                  {onReply}
+                />
+              </div>
+            {/if}
+          {/each}
+        </div>
 
         <!-- Load more search results -->
         {#if searchResults.length < searchTotalCount}

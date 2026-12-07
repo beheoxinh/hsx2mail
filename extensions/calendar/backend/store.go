@@ -972,19 +972,29 @@ func (s *Store) GetEvent(id string) (*Event, error) {
 	return ev, nil
 }
 
-// ListEventsForExpansion returns all events for the given calendars. The
-// recurrence expansion step (rrule_expand) then filters by the requested
-// window. v1 fetches everything — fine for typical calendars (<1k events
-// each). Time-bounded fetching is a future optimization.
+// ListEventsForExpansion returns all events for the given calendars.
 func (s *Store) ListEventsForExpansion(calendarIDs []string) ([]Event, error) {
+	return s.ListEventsForExpansionInRange(calendarIDs, 0, 0)
+}
+
+// ListEventsForExpansionInRange returns events for calendarIDs that may intersect
+// [fromUnix, toUnix] (or all events when both bounds are 0). Non-recurring
+// events outside the range are filtered in SQL; recurring events are included so
+// RRULE expansion can evaluate recurrences and exceptions.
+func (s *Store) ListEventsForExpansionInRange(calendarIDs []string, fromUnix, toUnix int64) ([]Event, error) {
 	if len(calendarIDs) == 0 {
 		return nil, nil
 	}
 	placeholders := make([]string, len(calendarIDs))
-	args := make([]any, len(calendarIDs))
+	args := make([]any, 0, len(calendarIDs)+2)
 	for i, id := range calendarIDs {
 		placeholders[i] = "?"
-		args[i] = id
+		args = append(args, id)
+	}
+	whereClause := fmt.Sprintf("calendar_id IN (%s)", strings.Join(placeholders, ","))
+	if fromUnix > 0 || toUnix > 0 {
+		whereClause += " AND ((rrule_text IS NOT NULL AND rrule_text != '') OR (dtend_unix >= ? AND dtstart_unix <= ?))"
+		args = append(args, fromUnix, toUnix)
 	}
 	q := fmt.Sprintf(`
 		SELECT id, calendar_id, uid, etag, href, provider_event_id,
@@ -992,8 +1002,7 @@ func (s *Store) ListEventsForExpansion(calendarIDs []string) ([]Event, error) {
 		       dtstart_unix, dtend_unix, is_all_day, COALESCE(tz_name, ''),
 		       COALESCE(rrule_text, ''), COALESCE(transparency, 'busy'), COALESCE(visibility, 'public'), ics_blob,
 		       attendees_json, organizer_json
-		FROM events WHERE calendar_id IN (%s)`,
-		strings.Join(placeholders, ","))
+		FROM events WHERE %s`, whereClause)
 
 	rows, err := s.DB().Query(q, args...)
 	if err != nil {
@@ -1061,14 +1070,58 @@ func (s *Store) ListOverrides(eventID string) ([]EventOverride, error) {
 	defer rows.Close()
 	var out []EventOverride
 	for rows.Next() {
-		var o EventOverride
-		if err := rows.Scan(&o.EventID, &o.RecurrenceIDUnix, &o.ICSBlob); err != nil {
+		var ov EventOverride
+		if err := rows.Scan(&ov.EventID, &ov.RecurrenceIDUnix, &ov.ICSBlob); err != nil {
 			return nil, fmt.Errorf("scan override: %w", err)
 		}
-		out = append(out, o)
+		out = append(out, ov)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate overrides: %w", err)
+	}
+	return out, nil
+}
+
+// ListOverridesByEventIDs batch-loads RECURRENCE-ID overrides for multiple recurring events.
+func (s *Store) ListOverridesByEventIDs(eventIDs []string) (map[string][]EventOverride, error) {
+	out := make(map[string][]EventOverride, len(eventIDs))
+	if len(eventIDs) == 0 {
+		return out, nil
+	}
+	const chunkSize = 400
+	for start := 0; start < len(eventIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(eventIDs) {
+			end = len(eventIDs)
+		}
+		batch := eventIDs[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		q := fmt.Sprintf(`
+			SELECT event_id, recurrence_id_unix, ics_blob
+			FROM event_recurrence_overrides WHERE event_id IN (%s)`,
+			strings.Join(placeholders, ","))
+		rows, err := s.DB().Query(q, args...)
+		if err != nil {
+			return nil, fmt.Errorf("query overrides batch: %w", err)
+		}
+		for rows.Next() {
+			var ov EventOverride
+			if err := rows.Scan(&ov.EventID, &ov.RecurrenceIDUnix, &ov.ICSBlob); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan override: %w", err)
+			}
+			out[ov.EventID] = append(out[ov.EventID], ov)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("iterate overrides: %w", err)
+		}
+		rows.Close()
 	}
 	return out, nil
 }

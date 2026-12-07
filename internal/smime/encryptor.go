@@ -11,6 +11,12 @@ import (
 	"go.mozilla.org/pkcs7"
 )
 
+func init() {
+	// Configure AES-256-CBC once at package init rather than mutating the package
+	// global on every Encrypt call (which races under concurrent S/MIME encryption).
+	pkcs7.ContentEncryptionAlgorithm = pkcs7.EncryptionAlgorithmAES256CBC
+}
+
 // Encryptor handles S/MIME message encryption
 type Encryptor struct {
 	store     *Store
@@ -49,7 +55,6 @@ func (enc *Encryptor) EncryptBytes(accountID, fromEmail string, data []byte) ([]
 	}
 
 	// Encrypt using PKCS#7 with AES-256-CBC
-	pkcs7.ContentEncryptionAlgorithm = pkcs7.EncryptionAlgorithmAES256CBC
 	encrypted, err := pkcs7.Encrypt(data, []*x509.Certificate{senderCert})
 	if err != nil {
 		return nil, fmt.Errorf("failed to encrypt data: %w", err)
@@ -109,7 +114,6 @@ func (enc *Encryptor) EncryptMessageToSelf(accountID, fromEmail string, rawMsg [
 	innerContent.Write(messageBody)
 
 	// Encrypt using PKCS#7 with AES-256-CBC (to self only)
-	pkcs7.ContentEncryptionAlgorithm = pkcs7.EncryptionAlgorithmAES256CBC
 	encrypted, err := pkcs7.Encrypt(innerContent.Bytes(), []*x509.Certificate{senderCert})
 	if err != nil {
 		return nil, fmt.Errorf("failed to encrypt message: %w", err)
@@ -217,7 +221,6 @@ func (enc *Encryptor) EncryptMessage(accountID, fromEmail string, recipientEmail
 	innerContent.Write(messageBody)
 
 	// Encrypt using PKCS#7 with AES-256-CBC
-	pkcs7.ContentEncryptionAlgorithm = pkcs7.EncryptionAlgorithmAES256CBC
 	encrypted, err := pkcs7.Encrypt(innerContent.Bytes(), recipientCerts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encrypt message: %w", err)

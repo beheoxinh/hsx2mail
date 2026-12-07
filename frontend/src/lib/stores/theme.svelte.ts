@@ -17,6 +17,69 @@ let portalTheme: 'light' | 'dark' = 'light'
 // email-content dark-filter toggle) need a Svelte-reactive way to observe it.
 let isDarkActive = $state<boolean>(false)
 
+export interface ThemeMailStyles {
+  bgLightness: number
+  bgHsl: string
+  saturate: number
+  hueRotate: number
+}
+
+let mailStylesInitialized = false
+let mailStylesVersion = $state(0)
+let cachedMailStyles: ThemeMailStyles = {
+  bgLightness: 0,
+  bgHsl: '#000',
+  saturate: 1,
+  hueRotate: 0,
+}
+
+function readMailStylesFromDOM(): ThemeMailStyles {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') {
+    return { bgLightness: 0, bgHsl: '#000', saturate: 1, hueRotate: 0 }
+  }
+  const styles = getComputedStyle(document.documentElement)
+  const bg = styles.getPropertyValue('--background').trim()
+  const bgHsl = bg ? `hsl(${bg})` : '#000'
+
+  let bgLightness = 0
+  const lOverride = styles.getPropertyValue('--dark-mail-bg-l').trim()
+  if (lOverride) {
+    const n = parseFloat(lOverride)
+    if (!Number.isNaN(n)) bgLightness = Math.max(0, Math.min(1, n / 100))
+  } else {
+    const lMatch = bg.match(/(\d+(?:\.\d+)?)%\s*$/)
+    if (lMatch) {
+      const l = parseFloat(lMatch[1])
+      if (!Number.isNaN(l)) bgLightness = Math.max(0, Math.min(1, l / 100))
+    }
+  }
+
+  let saturate = 1
+  const satOverride = styles.getPropertyValue('--dark-mail-saturate').trim()
+  if (satOverride) {
+    const n = parseFloat(satOverride)
+    if (!Number.isNaN(n) && n > 0) saturate = n
+  }
+
+  let hueRotate = 0
+  const hueOverride = styles.getPropertyValue('--dark-mail-hue').trim()
+  if (hueOverride) {
+    const n = parseFloat(hueOverride)
+    if (!Number.isNaN(n)) hueRotate = n
+  }
+
+  return { bgLightness, bgHsl, saturate, hueRotate }
+}
+
+export function getThemeMailStyles(): ThemeMailStyles {
+  void mailStylesVersion
+  if (!mailStylesInitialized) {
+    cachedMailStyles = readMailStylesFromDOM()
+    mailStylesInitialized = true
+  }
+  return cachedMailStyles
+}
+
 export function getIsDarkActive(): boolean {
   return isDarkActive
 }
@@ -32,6 +95,9 @@ export function applyTheme(themeName: ThemeMode) {
   const dark = scheme === 'dark'
   document.documentElement.classList.toggle('dark', dark)
   isDarkActive = dark
+  cachedMailStyles = readMailStylesFromDOM()
+  mailStylesInitialized = true
+  mailStylesVersion++
   // Save to localStorage for next session
   try {
     localStorage.setItem('hsx2mail-theme', dark ? 'dark' : 'light')

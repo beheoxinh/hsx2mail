@@ -34,6 +34,7 @@ let selectedContactId = $state<string | null>(null)
 let contacts = $state<v1.Contact[]>([])
 let detail = $state<v1.Contact | null>(null)
 let loading = $state<boolean>(false)
+let reloadGeneration = 0
 
 export const contactsView = {
   get selectedSourceId(): string {
@@ -71,14 +72,20 @@ export function setSearchQuery(q: string): void {
 }
 
 export async function reloadContacts(limit = 200, offset = 0): Promise<void> {
+  const gen = ++reloadGeneration
   loading = true
   try {
-    contacts = await ListContactsForBrowse(searchQuery, selectedSourceId, limit, offset) || []
+    const result = await ListContactsForBrowse(searchQuery, selectedSourceId, limit, offset) || []
+    if (gen !== reloadGeneration) return
+    contacts = result
   } catch (err) {
+    if (gen !== reloadGeneration) return
     console.error('Failed to list contacts for browse:', err)
     contacts = []
   } finally {
-    loading = false
+    if (gen === reloadGeneration) {
+      loading = false
+    }
   }
 }
 

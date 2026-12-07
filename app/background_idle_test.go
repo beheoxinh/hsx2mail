@@ -1,9 +1,13 @@
 package app
 
 import (
+	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/beheoxinh/hsx2mail/internal/account"
+	"github.com/beheoxinh/hsx2mail/internal/database"
 	"github.com/beheoxinh/hsx2mail/internal/imap"
 )
 
@@ -72,5 +76,34 @@ func TestRequestIdleResyncGivesUpAfterMaxAttempts(t *testing.T) {
 	}
 	if entry.attempts != 1 {
 		t.Errorf("attempts after fresh burst = %d, want 1", entry.attempts)
+	}
+}
+
+// TestSyncFolder_ErrorCleansUpSyncContext ensures failed SyncFolder calls do
+// not leave stale entries in a.syncContexts that would block future IDLE syncs.
+func TestSyncFolder_ErrorCleansUpSyncContext(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "sync-cleanup.db")
+	db, err := database.Open(dbPath)
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	a := NewApp(nil, false)
+	a.ctx = context.Background()
+	a.accountStore = account.NewStore(db)
+
+	if err := a.SyncFolder("missing-account", "folder-1"); err == nil {
+		t.Fatal("expected SyncFolder on missing account to return error")
+	}
+
+	a.syncMu.Lock()
+	remaining := len(a.syncContexts)
+	a.syncMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("syncContexts has %d stale entries after SyncFolder error, want 0", remaining)
 	}
 }

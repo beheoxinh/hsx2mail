@@ -19,6 +19,7 @@ type VCardScanner struct {
 	cache      []*Contact    // Cached contacts from vCard files
 	cacheTime  time.Time     // When the cache was last updated
 	cacheTTL   time.Duration // How long the cache is valid
+	scanMu     sync.Mutex    // Coalesces concurrent filesystem scans
 	mu         sync.RWMutex  // Protects cache access
 	log        zerolog.Logger
 }
@@ -73,9 +74,14 @@ func (s *VCardScanner) CacheSize() int {
 	return len(s.cache)
 }
 
-// Scan scans all known paths for vCard files and updates the cache
-// Returns the list of contacts found
+// Scan scans all known paths for vCard files and updates the cache.
+// Serialized with scanMu so concurrent callers coalesce instead of scanning in parallel.
 func (s *VCardScanner) Scan() ([]*Contact, error) {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	if cached := s.GetCachedContactsIfValid(); cached != nil {
+		return cached, nil
+	}
 	s.log.Debug().Strs("paths", s.knownPaths).Msg("Scanning for vCard files")
 
 	var allContacts []*Contact
@@ -263,6 +269,18 @@ func (s *VCardScanner) GetCachedContacts() []*Contact {
 	}
 
 	// Return a copy to prevent external modification
+	result := make([]*Contact, len(s.cache))
+	copy(result, s.cache)
+	return result
+}
+
+// GetCachedContactsIfValid returns a copy of cached contacts if the cache is still valid.
+func (s *VCardScanner) GetCachedContactsIfValid() []*Contact {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cache == nil || time.Since(s.cacheTime) >= s.cacheTTL {
+		return nil
+	}
 	result := make([]*Contact, len(s.cache))
 	copy(result, s.cache)
 	return result

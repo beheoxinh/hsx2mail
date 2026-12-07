@@ -19,6 +19,7 @@ type LinuxNetworkMonitor struct {
 	conn      *dbus.Conn
 	events    chan NetworkEvent
 	stopChan  chan struct{}
+	stopOnce  sync.Once
 	notifyCh  chan struct{} // signaled on connectivity change for WaitForConnection
 	running   bool
 	connected bool
@@ -40,7 +41,10 @@ func NewNetworkMonitor() NetworkMonitor {
 func (m *LinuxNetworkMonitor) Start(ctx context.Context) error {
 	log := logging.WithComponent("network-monitor")
 
-	if m.running {
+	m.mu.RLock()
+	alreadyRunning := m.running
+	m.mu.RUnlock()
+	if alreadyRunning {
 		return nil
 	}
 
@@ -55,8 +59,10 @@ func (m *LinuxNetworkMonitor) Start(ctx context.Context) error {
 	}
 
 	// Neither available — run without connectivity monitoring
+	m.mu.Lock()
 	m.method = "none"
 	m.running = true
+	m.mu.Unlock()
 	log.Warn().Msg("No network monitor available (portal and NetworkManager both unavailable) — assuming online")
 	return nil
 }
@@ -65,18 +71,16 @@ func (m *LinuxNetworkMonitor) Start(ctx context.Context) error {
 func (m *LinuxNetworkMonitor) startPortal(ctx context.Context) error {
 	log := logging.WithComponent("network-monitor")
 
-	conn, err := dbus.SessionBus()
+	// Open a private session bus connection so Stop() can close it cleanly.
+	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		return err
 	}
 
 	// Check if the portal service is actually running before calling it.
-	// NameHasOwner is a fast call to the D-Bus daemon that does NOT trigger
-	// service activation. Without this guard, GetAvailable hangs forever
-	// in environments where the portal is activatable but not running
-	// (e.g. containers, minimal desktops without xdg-desktop-portal).
 	var hasOwner bool
 	if err := conn.BusObject().Call("org.freedesktop.DBus.NameHasOwner", 0, "org.freedesktop.portal.Desktop").Store(&hasOwner); err != nil || !hasOwner {
+		_ = conn.Close()
 		return fmt.Errorf("portal service not running")
 	}
 
@@ -85,25 +89,29 @@ func (m *LinuxNetworkMonitor) startPortal(ctx context.Context) error {
 	var available bool
 	err = obj.Call("org.freedesktop.portal.NetworkMonitor.GetAvailable", 0).Store(&available)
 	if err != nil {
+		_ = conn.Close()
 		return err
 	}
-
-	m.conn = conn
-	m.method = "portal"
-	m.connected = available
-	m.running = true
 
 	// Subscribe to the changed signal
 	matchRule := "type='signal',interface='org.freedesktop.portal.NetworkMonitor',member='changed',path='/org/freedesktop/portal/desktop'"
 	call := conn.BusObject().Call("org.freedesktop.DBus.AddMatch", 0, matchRule)
 	if call.Err != nil {
-		// Don't close conn — it's the shared session bus used by GTK/WebKit
-		m.conn = nil
-		m.running = false
+		_ = conn.Close()
 		return call.Err
 	}
 
-	go m.listenPortal(ctx)
+	m.mu.Lock()
+	m.conn = conn
+	m.method = "portal"
+	m.connected = available
+	m.stopChan = make(chan struct{})
+	m.stopOnce = sync.Once{}
+	m.running = true
+	stopCh := m.stopChan
+	m.mu.Unlock()
+
+	go m.listenPortal(ctx, conn, matchRule, stopCh)
 
 	log.Info().Str("method", "portal").Bool("connected", available).Msg("Network monitor started")
 	return nil
@@ -113,7 +121,8 @@ func (m *LinuxNetworkMonitor) startPortal(ctx context.Context) error {
 func (m *LinuxNetworkMonitor) startNetworkManager(ctx context.Context) error {
 	log := logging.WithComponent("network-monitor")
 
-	conn, err := dbus.SystemBus()
+	// Open a private system bus connection so Stop() can close it cleanly.
+	conn, err := dbus.ConnectSystemBus()
 	if err != nil {
 		return err
 	}
@@ -123,43 +132,50 @@ func (m *LinuxNetworkMonitor) startNetworkManager(ctx context.Context) error {
 	var state uint32
 	err = obj.Call("org.freedesktop.NetworkManager.state", 0).Store(&state)
 	if err != nil {
-		// Don't close conn — it's the shared system bus
+		_ = conn.Close()
 		return err
 	}
-
-	m.conn = conn
-	m.method = "networkmanager"
-	m.connected = nmStateConnected(state)
-	m.running = true
 
 	// Subscribe to StateChanged signal
 	matchRule := "type='signal',interface='org.freedesktop.NetworkManager',member='StateChanged'"
 	call := conn.BusObject().Call("org.freedesktop.DBus.AddMatch", 0, matchRule)
 	if call.Err != nil {
-		// Don't close conn — it's the shared system bus
-		m.conn = nil
-		m.running = false
+		_ = conn.Close()
 		return call.Err
 	}
 
-	go m.listenNetworkManager(ctx)
+	m.mu.Lock()
+	m.conn = conn
+	m.method = "networkmanager"
+	m.connected = nmStateConnected(state)
+	m.stopChan = make(chan struct{})
+	m.stopOnce = sync.Once{}
+	m.running = true
+	stopCh := m.stopChan
+	m.mu.Unlock()
 
-	log.Info().Str("method", "networkmanager").Bool("connected", m.connected).Msg("Network monitor started")
+	go m.listenNetworkManager(ctx, conn, matchRule, stopCh)
+
+	log.Info().Str("method", "networkmanager").Bool("connected", nmStateConnected(state)).Msg("Network monitor started")
 	return nil
 }
 
 // listenPortal listens for XDG Portal NetworkMonitor changed signals
-func (m *LinuxNetworkMonitor) listenPortal(ctx context.Context) {
+func (m *LinuxNetworkMonitor) listenPortal(ctx context.Context, conn *dbus.Conn, matchRule string, stopCh <-chan struct{}) {
 	log := logging.WithComponent("network-monitor")
 
 	signals := make(chan *dbus.Signal, 10)
-	m.conn.Signal(signals)
+	conn.Signal(signals)
+	defer func() {
+		conn.RemoveSignal(signals)
+		_ = conn.BusObject().Call("org.freedesktop.DBus.RemoveMatch", 0, matchRule).Err
+	}()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-m.stopChan:
+		case <-stopCh:
 			return
 		case signal := <-signals:
 			if signal == nil {
@@ -170,7 +186,7 @@ func (m *LinuxNetworkMonitor) listenPortal(ctx context.Context) {
 			}
 
 			// Portal changed signal has no parameters — query current state
-			obj := m.conn.Object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
+			obj := conn.Object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
 			var available bool
 			if err := obj.Call("org.freedesktop.portal.NetworkMonitor.GetAvailable", 0).Store(&available); err != nil {
 				log.Warn().Err(err).Msg("Failed to get network availability after portal changed signal")
@@ -183,17 +199,21 @@ func (m *LinuxNetworkMonitor) listenPortal(ctx context.Context) {
 }
 
 // listenNetworkManager listens for NetworkManager StateChanged signals
-func (m *LinuxNetworkMonitor) listenNetworkManager(ctx context.Context) {
+func (m *LinuxNetworkMonitor) listenNetworkManager(ctx context.Context, conn *dbus.Conn, matchRule string, stopCh <-chan struct{}) {
 	log := logging.WithComponent("network-monitor")
 
 	signals := make(chan *dbus.Signal, 10)
-	m.conn.Signal(signals)
+	conn.Signal(signals)
+	defer func() {
+		conn.RemoveSignal(signals)
+		_ = conn.BusObject().Call("org.freedesktop.DBus.RemoveMatch", 0, matchRule).Err
+	}()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-m.stopChan:
+		case <-stopCh:
 			return
 		case signal := <-signals:
 			if signal == nil {
@@ -280,9 +300,17 @@ func (m *LinuxNetworkMonitor) Invalidate() {
 // state. This is needed because the OS may not emit a signal if the network state
 // didn't actually change (e.g. WiFi stays associated through suspend-to-RAM).
 func (m *LinuxNetworkMonitor) refreshState() {
-	switch m.method {
+	m.mu.RLock()
+	method := m.method
+	conn := m.conn
+	m.mu.RUnlock()
+	if conn == nil {
+		return
+	}
+
+	switch method {
 	case "portal":
-		obj := m.conn.Object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
+		obj := conn.Object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
 		var available bool
 		if err := obj.Call("org.freedesktop.portal.NetworkMonitor.GetAvailable", 0).Store(&available); err == nil {
 			m.mu.Lock()
@@ -290,7 +318,7 @@ func (m *LinuxNetworkMonitor) refreshState() {
 			m.mu.Unlock()
 		}
 	case "networkmanager":
-		obj := m.conn.Object("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager")
+		obj := conn.Object("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager")
 		var state uint32
 		if err := obj.Call("org.freedesktop.NetworkManager.state", 0).Store(&state); err == nil {
 			m.mu.Lock()
@@ -313,10 +341,16 @@ func (m *LinuxNetworkMonitor) WaitForConnection(ctx context.Context) bool {
 
 	log.Info().Msg("Network not available, waiting for connectivity signal...")
 
+	m.mu.RLock()
+	stopCh := m.stopChan
+	m.mu.RUnlock()
+
 	// Wait for a D-Bus signal indicating connectivity change
 	for {
 		select {
 		case <-ctx.Done():
+			return false
+		case <-stopCh:
 			return false
 		case <-m.notifyCh:
 			if m.IsConnected() {
@@ -330,19 +364,23 @@ func (m *LinuxNetworkMonitor) WaitForConnection(ctx context.Context) bool {
 func (m *LinuxNetworkMonitor) Stop() error {
 	log := logging.WithComponent("network-monitor")
 
+	m.mu.Lock()
 	if !m.running {
+		m.mu.Unlock()
 		return nil
 	}
-
 	m.running = false
-	close(m.stopChan)
+	m.stopOnce.Do(func() { close(m.stopChan) })
+	conn := m.conn
+	method := m.method
+	m.conn = nil
+	m.mu.Unlock()
 
-	if m.conn != nil {
-		m.conn.Close()
-		m.conn = nil
+	if conn != nil {
+		_ = conn.Close()
 	}
 
-	log.Info().Str("method", m.method).Msg("Network monitor stopped")
+	log.Info().Str("method", method).Msg("Network monitor stopped")
 	return nil
 }
 

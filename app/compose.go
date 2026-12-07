@@ -560,8 +560,21 @@ func (ops *composeOps) sendMessage(ctx context.Context, accountID string, msg sm
 //
 // A nil staging store (unwritable staging directory) falls back to the legacy
 // base64 form so attaching still works, just at the old IPC cost.
+const (
+	maxComposerAttachmentBytes  = 50 * 1024 * 1024 // 50 MB attachment safety cap
+	maxComposerInlineImageBytes = 10 * 1024 * 1024 // 10 MB inline image safety cap
+)
+
 func readFileAsAttachment(staging *draft.StagingStore, filePath string) (*ComposerAttachment, error) {
 	log := logging.WithComponent("compose")
+
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat file: %w", err)
+	}
+	if info.Size() > maxComposerAttachmentBytes {
+		return nil, fmt.Errorf("attachment %s exceeds maximum size (%d MB)", filepath.Base(filePath), maxComposerAttachmentBytes/(1024*1024))
+	}
 
 	content, err := os.ReadFile(filePath)
 	if err != nil {
@@ -607,6 +620,14 @@ func readFileAsAttachment(staging *draft.StagingStore, filePath string) (*Compos
 // the staging optimization.
 func readFileAsInlineImage(filePath string) (*ComposerAttachment, error) {
 	log := logging.WithComponent("compose")
+
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat file: %w", err)
+	}
+	if info.Size() > maxComposerInlineImageBytes {
+		return nil, fmt.Errorf("inline image %s exceeds maximum size (%d MB)", filepath.Base(filePath), maxComposerInlineImageBytes/(1024*1024))
+	}
 
 	content, err := os.ReadFile(filePath)
 	if err != nil {

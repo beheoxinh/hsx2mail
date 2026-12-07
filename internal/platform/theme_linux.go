@@ -5,6 +5,7 @@ package platform
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/beheoxinh/hsx2mail/internal/logging"
@@ -20,9 +21,11 @@ const (
 
 // LinuxThemeMonitor monitors system theme changes via the XDG Settings Portal
 type LinuxThemeMonitor struct {
+	mu       sync.RWMutex
 	conn     *dbus.Conn
 	events   chan SystemTheme
 	stopChan chan struct{}
+	stopOnce sync.Once
 	running  bool
 	current  SystemTheme
 }
@@ -39,23 +42,27 @@ func NewThemeMonitor() ThemeMonitor {
 func (m *LinuxThemeMonitor) Start(ctx context.Context) error {
 	log := logging.WithComponent("theme-monitor")
 
+	m.mu.Lock()
 	if m.running {
+		m.mu.Unlock()
 		return nil
 	}
 
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
+		m.mu.Unlock()
 		log.Warn().Err(err).Msg("Failed to connect to session D-Bus for theme monitoring")
 		return err
 	}
 	m.conn = conn
 
 	// Read initial color-scheme value from the portal
-	theme, err := m.readColorScheme()
+	theme, err := m.readColorSchemeLocked()
 	if err != nil {
-		log.Warn().Err(err).Msg("Failed to read color-scheme from Settings Portal")
-		conn.Close()
+		_ = conn.Close()
 		m.conn = nil
+		m.mu.Unlock()
+		log.Warn().Err(err).Msg("Failed to read color-scheme from Settings Portal")
 		return err
 	}
 	m.current = theme
@@ -68,21 +75,27 @@ func (m *LinuxThemeMonitor) Start(ctx context.Context) error {
 	)
 	call := conn.BusObject().Call("org.freedesktop.DBus.AddMatch", 0, matchRule)
 	if call.Err != nil {
-		log.Warn().Err(call.Err).Msg("Failed to subscribe to SettingChanged signal")
-		conn.Close()
+		_ = conn.Close()
 		m.conn = nil
+		m.mu.Unlock()
+		log.Warn().Err(call.Err).Msg("Failed to subscribe to SettingChanged signal")
 		return call.Err
 	}
 
+	m.stopChan = make(chan struct{})
+	m.stopOnce = sync.Once{}
 	m.running = true
-	go m.listenForSignals(ctx)
+	stopCh := m.stopChan
+	m.mu.Unlock()
+
+	go m.listenForSignals(ctx, conn, matchRule, stopCh)
 
 	log.Info().Msg("Theme monitor started (XDG Settings Portal)")
 	return nil
 }
 
 // readColorScheme reads the current color-scheme from the Settings Portal
-func (m *LinuxThemeMonitor) readColorScheme() (SystemTheme, error) {
+func (m *LinuxThemeMonitor) readColorSchemeLocked() (SystemTheme, error) {
 	obj := m.conn.Object(portalDest, dbus.ObjectPath(portalPath))
 	call := obj.Call(settingsIface+".Read", 0, appearanceNS, colorSchemeKey)
 	if call.Err != nil {
@@ -125,11 +138,15 @@ func parseColorScheme(v dbus.Variant) (SystemTheme, error) {
 }
 
 // listenForSignals listens for SettingChanged D-Bus signals
-func (m *LinuxThemeMonitor) listenForSignals(ctx context.Context) {
+func (m *LinuxThemeMonitor) listenForSignals(ctx context.Context, conn *dbus.Conn, matchRule string, stopCh <-chan struct{}) {
 	log := logging.WithComponent("theme-monitor")
 
 	signals := make(chan *dbus.Signal, 10)
-	m.conn.Signal(signals)
+	conn.Signal(signals)
+	defer func() {
+		conn.RemoveSignal(signals)
+		_ = conn.BusObject().Call("org.freedesktop.DBus.RemoveMatch", 0, matchRule).Err
+	}()
 
 	for {
 		select {
@@ -137,7 +154,7 @@ func (m *LinuxThemeMonitor) listenForSignals(ctx context.Context) {
 			log.Debug().Msg("Context cancelled, stopping theme monitor listener")
 			return
 
-		case <-m.stopChan:
+		case <-stopCh:
 			log.Debug().Msg("Stop requested, stopping theme monitor listener")
 			return
 
@@ -172,11 +189,14 @@ func (m *LinuxThemeMonitor) listenForSignals(ctx context.Context) {
 				continue
 			}
 
+			m.mu.Lock()
 			if theme == m.current {
+				m.mu.Unlock()
 				continue
 			}
-
 			m.current = theme
+			m.mu.Unlock()
+
 			log.Info().Str("theme", string(theme)).Msg("System theme changed via Settings Portal")
 
 			// Non-blocking send to events channel
@@ -191,6 +211,8 @@ func (m *LinuxThemeMonitor) listenForSignals(ctx context.Context) {
 
 // GetTheme returns the current system theme preference
 func (m *LinuxThemeMonitor) GetTheme() SystemTheme {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.current
 }
 
@@ -203,16 +225,19 @@ func (m *LinuxThemeMonitor) Events() <-chan SystemTheme {
 func (m *LinuxThemeMonitor) Stop() error {
 	log := logging.WithComponent("theme-monitor")
 
+	m.mu.Lock()
 	if !m.running {
+		m.mu.Unlock()
 		return nil
 	}
-
 	m.running = false
-	close(m.stopChan)
+	m.stopOnce.Do(func() { close(m.stopChan) })
+	conn := m.conn
+	m.conn = nil
+	m.mu.Unlock()
 
-	if m.conn != nil {
-		m.conn.Close()
-		m.conn = nil
+	if conn != nil {
+		_ = conn.Close()
 	}
 
 	log.Info().Msg("Theme monitor stopped")

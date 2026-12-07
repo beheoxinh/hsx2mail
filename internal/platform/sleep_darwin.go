@@ -83,6 +83,7 @@ import (
 
 // DarwinSleepWakeMonitor monitors sleep/wake events on macOS using IOKit
 type DarwinSleepWakeMonitor struct {
+	mu       sync.Mutex
 	events   chan SleepWakeEvent
 	stopChan chan struct{}
 	wg       sync.WaitGroup
@@ -90,11 +91,16 @@ type DarwinSleepWakeMonitor struct {
 }
 
 // package-level singleton so the C callback can reach the Go instance
-var darwinSleepMon *DarwinSleepWakeMonitor
+var (
+	darwinSleepMonMu sync.RWMutex
+	darwinSleepMon   *DarwinSleepWakeMonitor
+)
 
 //export goSleepWakeCallback
 func goSleepWakeCallback(isSleeping C.int) {
+	darwinSleepMonMu.RLock()
 	mon := darwinSleepMon
+	darwinSleepMonMu.RUnlock()
 	if mon == nil {
 		return
 	}
@@ -123,12 +129,16 @@ func NewSleepWakeMonitor() SleepWakeMonitor {
 func (m *DarwinSleepWakeMonitor) Start(ctx context.Context) error {
 	log := logging.WithComponent("sleep-wake")
 
+	m.mu.Lock()
 	if m.running {
+		m.mu.Unlock()
 		return nil
 	}
-
+	darwinSleepMonMu.Lock()
 	darwinSleepMon = m
+	darwinSleepMonMu.Unlock()
 	m.running = true
+	m.mu.Unlock()
 
 	m.wg.Add(1)
 	go func() {
@@ -155,15 +165,22 @@ func (m *DarwinSleepWakeMonitor) Events() <-chan SleepWakeEvent {
 func (m *DarwinSleepWakeMonitor) Stop() error {
 	log := logging.WithComponent("sleep-wake")
 
+	m.mu.Lock()
 	if !m.running {
+		m.mu.Unlock()
 		return nil
 	}
-
 	m.running = false
+	m.mu.Unlock()
+
 	C.stopSleepWakeMonitor()
 	m.wg.Wait()
 
-	darwinSleepMon = nil
+	darwinSleepMonMu.Lock()
+	if darwinSleepMon == m {
+		darwinSleepMon = nil
+	}
+	darwinSleepMonMu.Unlock()
 
 	log.Info().Msg("Sleep/wake monitor stopped (macOS)")
 	return nil

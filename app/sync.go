@@ -39,9 +39,9 @@ func (a *App) SyncFolder(accountID, folderID string) error {
 	a.syncLastRequest[syncKey] = time.Now()
 
 	// Cancel existing sync for this specific folder if any
-	if cancel, exists := a.syncContexts[syncKey]; exists {
+	if entry, exists := a.syncContexts[syncKey]; exists {
 		log.Debug().Str("account", accountID).Str("folder", folderID).Msg("Cancelling existing sync for restart")
-		cancel()
+		entry.cancel()
 		// Small delay to let goroutines clean up
 		a.syncMu.Unlock()
 		time.Sleep(100 * time.Millisecond)
@@ -50,16 +50,28 @@ func (a *App) SyncFolder(accountID, folderID string) error {
 
 	// Create new cancellable context for this sync
 	ctx, cancel := context.WithCancel(a.ctx)
-	a.syncContexts[syncKey] = cancel
+	myID := a.syncSeq.Add(1)
+	if a.syncContexts == nil {
+		a.syncContexts = make(map[string]syncEntry)
+	}
+	a.syncContexts[syncKey] = syncEntry{cancel: cancel, id: myID}
+	sem := a.bodyFetchSem
 
 	a.syncMu.Unlock()
 
-	// NOTE: Don't cleanup syncContexts here - body sync runs in goroutine
-	// and needs the context to remain cancellable. Cleanup happens in the goroutine.
+	cleanupSyncContext := func() {
+		cancel()
+		a.syncMu.Lock()
+		if cur, exists := a.syncContexts[syncKey]; exists && cur.id == myID {
+			delete(a.syncContexts, syncKey)
+		}
+		a.syncMu.Unlock()
+	}
 
 	// Get account to determine sync period
 	acc, err := a.accountStore.Get(accountID)
 	if err != nil {
+		cleanupSyncContext()
 		return fmt.Errorf("failed to get account: %w", err)
 	}
 	syncPeriodDays := 30 // default (0 means all messages)
@@ -70,6 +82,7 @@ func (a *App) SyncFolder(accountID, folderID string) error {
 	// Use ctx (not a.ctx) for sync operations so they can be cancelled
 	err = a.syncEngine.SyncMessages(ctx, accountID, folderID, syncPeriodDays, false)
 	if err != nil {
+		cleanupSyncContext()
 		// Check if this was a cancellation
 		if ctx.Err() != nil {
 			log.Debug().Str("account", accountID).Str("folder", folderID).Msg("Sync cancelled")
@@ -96,11 +109,6 @@ func (a *App) SyncFolder(accountID, folderID string) error {
 		return err
 	}
 
-	// Checkpoint WAL after heavy sync operation
-	if checkpointErr := a.db.Checkpoint(); checkpointErr != nil {
-		log.Warn().Err(checkpointErr).Msg("WAL checkpoint after SyncFolder failed")
-	}
-
 	// Emit folder count change event so frontend updates sidebar
 	if folderObj, folderErr := a.folderStore.Get(folderID); folderErr == nil && folderObj != nil {
 		log.Debug().
@@ -118,16 +126,8 @@ func (a *App) SyncFolder(accountID, folderID string) error {
 
 	// Start background body fetching (emits progress events for "bodies" phase)
 	// Pass ctx so body fetch can also be cancelled
-	go func(syncCtx context.Context, syncDays int, cancelFn context.CancelFunc, key string) {
-		// Cleanup sync context when goroutine completes
-		defer func() {
-			a.syncMu.Lock()
-			// Only delete if it's still our cancel function (not replaced by newer sync)
-			if currentCancel, exists := a.syncContexts[key]; exists && fmt.Sprintf("%p", currentCancel) == fmt.Sprintf("%p", cancelFn) {
-				delete(a.syncContexts, key)
-			}
-			a.syncMu.Unlock()
-		}()
+	go func(syncCtx context.Context, syncDays int) {
+		defer cleanupSyncContext()
 
 		// Panic recovery - ensure we always emit an event so UI doesn't get stuck
 		defer func() {
@@ -140,6 +140,19 @@ func (a *App) SyncFolder(accountID, folderID string) error {
 				})
 			}
 		}()
+
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-syncCtx.Done():
+				wailsRuntime.EventsEmit(a.ctx, "folder:synced", map[string]interface{}{
+					"accountId": accountID,
+					"folderId":  folderID,
+				})
+				return
+			}
+		}
 
 		bodyErr := a.syncEngine.FetchBodiesInBackground(syncCtx, accountID, folderID, syncDays)
 
@@ -167,7 +180,7 @@ func (a *App) SyncFolder(accountID, folderID string) error {
 				"folderId":  folderID,
 			})
 		}
-	}(ctx, syncPeriodDays, cancel, syncKey)
+	}(ctx, syncPeriodDays)
 
 	return nil
 }
@@ -288,32 +301,22 @@ func (a *App) getSyncFolders(accountID string) ([]*folder.Folder, error) {
 	if acct.SyncFoldersEnabled {
 		return a.folderStore.ListSubscribed(accountID)
 	}
-	core, err := a.getCoreOnlyFolders(accountID)
+	allFolders, err := a.folderStore.List(accountID)
 	if err != nil {
 		return nil, err
 	}
-	secondary, err := a.getSecondaryFolders(accountID)
-	if err != nil {
-		return nil, err
-	}
-	// Merge, dedupe by ID (core first so it wins any duplicate).
-	byID := make(map[string]*folder.Folder, len(core)+len(secondary))
-	all := make([]*folder.Folder, 0, len(core)+len(secondary))
-	for _, f := range core {
-		if _, dup := byID[f.ID]; dup {
-			continue
+	var core, secondary []*folder.Folder
+	for _, f := range allFolders {
+		switch f.Type {
+		case folder.TypeInbox, folder.TypeDrafts, folder.TypeSent:
+			core = append(core, f)
+		default:
+			if folder.IsSecondaryFolder(f.Type) {
+				secondary = append(secondary, f)
+			}
 		}
-		byID[f.ID] = f
-		all = append(all, f)
 	}
-	for _, f := range secondary {
-		if _, dup := byID[f.ID]; dup {
-			continue
-		}
-		byID[f.ID] = f
-		all = append(all, f)
-	}
-	return all, nil
+	return append(core, secondary...), nil
 }
 
 // getSecondaryFolders returns secondary folders (Trash, Spam, Archive, All Mail,
@@ -451,9 +454,9 @@ func (a *App) CancelFolderSync(accountID, folderID string) {
 	defer a.syncMu.Unlock()
 
 	syncKey := accountID + ":" + folderID
-	if cancel, exists := a.syncContexts[syncKey]; exists {
+	if entry, exists := a.syncContexts[syncKey]; exists {
 		log.Info().Str("syncKey", syncKey).Msg("Cancelling folder sync")
-		cancel()
+		entry.cancel()
 		delete(a.syncContexts, syncKey)
 	}
 }
@@ -466,10 +469,10 @@ func (a *App) CancelAccountSync(accountID string) {
 
 	// Find and cancel all syncs for this account (keys are "accountID:folderID")
 	prefix := accountID + ":"
-	for key, cancel := range a.syncContexts {
+	for key, entry := range a.syncContexts {
 		if strings.HasPrefix(key, prefix) {
 			log.Info().Str("syncKey", key).Msg("Cancelling folder sync")
-			cancel()
+			entry.cancel()
 			delete(a.syncContexts, key)
 		}
 	}
@@ -487,11 +490,11 @@ func (a *App) CancelAllSyncs() {
 	// Set cancellation flag so SyncAllComplete/SyncAccountComplete loops stop
 	a.syncCancelled = true
 
-	for syncKey, cancel := range a.syncContexts {
+	for syncKey, entry := range a.syncContexts {
 		log.Info().Str("syncKey", syncKey).Msg("Cancelling sync")
-		cancel()
+		entry.cancel()
 	}
-	a.syncContexts = make(map[string]context.CancelFunc)
+	a.syncContexts = make(map[string]syncEntry)
 
 	a.syncMu.Unlock()
 

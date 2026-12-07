@@ -87,13 +87,14 @@ func (s *BaseServer) OnMessage(handler MessageHandler) {
 func (s *BaseServer) Send(clientID string, msg Message) error {
 	s.mu.RLock()
 	client, ok := s.clients[clientID]
+	authed := ok && client.authenticated
 	s.mu.RUnlock()
 
 	if !ok {
 		return fmt.Errorf("client %s not found", clientID)
 	}
 
-	if !client.authenticated {
+	if !authed {
 		return fmt.Errorf("client %s not authenticated", clientID)
 	}
 
@@ -140,22 +141,24 @@ func (s *BaseServer) Clients() []string {
 
 // Stop gracefully shuts down the server.
 func (s *BaseServer) Stop() error {
-	if s.cancel != nil {
-		s.cancel()
-	}
-
-	// Close the listener to stop accepting new connections
-	if s.listener != nil {
-		s.listener.Close()
-	}
-
-	// Close all client connections
 	s.mu.Lock()
+	cancel := s.cancel
+	listener := s.listener
+	s.listener = nil
 	for _, client := range s.clients {
 		client.conn.Close()
 	}
 	s.clients = make(map[string]*serverClient)
 	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	// Close the listener to stop accepting new connections
+	if listener != nil {
+		_ = listener.Close()
+	}
 
 	// Wait for all goroutines to finish
 	s.wg.Wait()
@@ -175,19 +178,39 @@ func (s *BaseServer) SetListener(listener net.Listener, address string) {
 // AcceptLoop accepts incoming connections until the context is cancelled.
 // This should be called by platform-specific implementations from Start().
 func (s *BaseServer) AcceptLoop(ctx context.Context) error {
-	s.ctx, s.cancel = context.WithCancel(ctx)
+	loopCtx, cancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	s.ctx = loopCtx
+	s.cancel = cancel
+	listener := s.listener
+	s.mu.Unlock()
+
+	if listener == nil {
+		return fmt.Errorf("listener not set")
+	}
+
+	backoff := 10 * time.Millisecond
+	const maxBackoff = time.Second
 
 	for {
-		conn, err := s.listener.Accept()
+		conn, err := listener.Accept()
 		if err != nil {
-			select {
-			case <-s.ctx.Done():
-				return nil // Normal shutdown
-			default:
-				slog.Error("failed to accept connection", "error", err)
-				continue
+			if errors.Is(err, net.ErrClosed) || loopCtx.Err() != nil {
+				return nil
 			}
+			slog.Error("failed to accept connection", "error", err)
+			select {
+			case <-loopCtx.Done():
+				return nil
+			case <-time.After(backoff):
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
 		}
+		backoff = 10 * time.Millisecond
 
 		// Cap concurrent connections before spending a goroutine, a socket fd
 		// and a ReadBufferSize buffer on it.
@@ -301,7 +324,9 @@ func (s *BaseServer) authenticateClient(client *serverClient) bool {
 		return false
 	}
 
+	s.mu.Lock()
 	client.authenticated = true
+	s.mu.Unlock()
 	s.sendAuthResponse(client, true, "")
 	return true
 }

@@ -40,49 +40,101 @@ func (f *FTSIndexer) SetCompleteCallback(cb func(folderID string)) {
 	f.onComplete = cb
 }
 
-// IndexAllFolders indexes all folders across all accounts
-// This should be called in the background after app startup
+// IndexAllFolders ensures the FTS5 index and fts_index_status are consistent
+// across all folders. Because messages_fts triggers keep the FTS index updated
+// on every insert/update/delete, a healthy database only reconciles status rows
+// without rewriting any FTS B-tree segments.
 func (f *FTSIndexer) IndexAllFolders(ctx context.Context) error {
-	logging.Info().Msg("Starting background FTS indexing for all folders")
+	logging.Info().Msg("Checking FTS index consistency for all folders")
 
-	// Get all folder IDs
-	rows, err := f.db.QueryContext(ctx, `SELECT id FROM folders`)
+	var msgCount, ftsCount int
+	if err := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages`).Scan(&msgCount); err != nil {
+		return fmt.Errorf("failed to count messages: %w", err)
+	}
+	if err := f.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages_fts_docsize`).Scan(&ftsCount); err != nil {
+		// Fallback to per-folder check if shadow table is unavailable.
+		ftsCount = -1
+	}
+
+	if ftsCount != msgCount {
+		logging.Info().
+			Int("messages", msgCount).
+			Int("ftsDocs", ftsCount).
+			Msg("FTS count mismatch detected, rebuilding FTS index")
+		if _, err := f.db.ExecContext(ctx, `INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`); err != nil {
+			return fmt.Errorf("failed to rebuild FTS index: %w", err)
+		}
+		if _, err := f.db.ExecContext(ctx, `INSERT INTO messages_fts(messages_fts) VALUES('optimize')`); err != nil {
+			logging.Debug().Err(err).Msg("FTS optimize after rebuild failed")
+		}
+	}
+
+	return f.syncFolderIndexStatuses(ctx)
+}
+
+func (f *FTSIndexer) syncFolderIndexStatuses(ctx context.Context) error {
+	rows, err := f.db.QueryContext(ctx, `
+		SELECT f.id, COALESCE(COUNT(m.id), 0)
+		FROM folders f
+		LEFT JOIN messages m ON m.folder_id = f.id
+		GROUP BY f.id
+	`)
 	if err != nil {
-		return fmt.Errorf("failed to get folders: %w", err)
+		return fmt.Errorf("failed to query folder message counts: %w", err)
 	}
-	defer rows.Close()
-
-	var folderIDs []string
+	type folderCount struct {
+		id    string
+		count int
+	}
+	var counts []folderCount
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return fmt.Errorf("failed to scan folder ID: %w", err)
+		var fc folderCount
+		if err := rows.Scan(&fc.id, &fc.count); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to scan folder count: %w", err)
 		}
-		folderIDs = append(folderIDs, id)
+		counts = append(counts, fc)
 	}
-
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("error iterating folders: %w", err)
+		rows.Close()
+		return fmt.Errorf("failed to iterate folder counts: %w", err)
+	}
+	rows.Close()
+
+	tx, err := f.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin FTS status transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO fts_index_status (folder_id, indexed_count, total_count, is_complete, last_indexed_at)
+		VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP)
+		ON CONFLICT(folder_id) DO UPDATE SET
+			indexed_count = excluded.indexed_count,
+			total_count = excluded.total_count,
+			is_complete = 1,
+			last_indexed_at = excluded.last_indexed_at
+	`)
+	if err != nil {
+		return fmt.Errorf("failed to prepare FTS status update: %w", err)
+	}
+	defer stmt.Close()
+
+	for _, fc := range counts {
+		if _, err := stmt.ExecContext(ctx, fc.id, fc.count, fc.count); err != nil {
+			return fmt.Errorf("failed to update FTS status for %s: %w", fc.id, err)
+		}
 	}
 
-	logging.Info().Int("folderCount", len(folderIDs)).Msg("Found folders to index")
-
-	// Index each folder
-	for _, folderID := range folderIDs {
-		select {
-		case <-ctx.Done():
-			logging.Info().Msg("FTS indexing cancelled")
-			return ctx.Err()
-		default:
-		}
-
-		if err := f.IndexFolder(ctx, folderID); err != nil {
-			logging.Error().Err(err).Str("folderID", folderID).Msg("Failed to index folder")
-			// Continue with other folders
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit FTS status update: %w", err)
+	}
+	for _, fc := range counts {
+		if f.onComplete != nil {
+			f.onComplete(fc.id)
 		}
 	}
-
-	logging.Info().Msg("Background FTS indexing completed for all folders")
 	return nil
 }
 
@@ -151,76 +203,100 @@ func (f *FTSIndexer) IndexFolder(ctx context.Context, folderID string) error {
 		logging.Warn().Err(err).Str("folderID", folderID).Msg("Failed to initialize index status")
 	}
 
-	// Index in batches to avoid blocking
+	// Index in keyset batches (closing rows BEFORE opening write tx to prevent pool contention)
 	const batchSize = 200
 	indexed := 0
+	var lastRowID int64
 
-	for offset := 0; offset < totalCount; offset += batchSize {
+	type ftsBatchRow struct {
+		rowid     int64
+		subject   string
+		fromName  string
+		fromEmail string
+		toList    string
+		ccList    string
+		snippet   string
+		bodyText  string
+	}
+
+	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
 		}
 
-		// Get batch of message rowids that need indexing
 		rows, err := f.db.QueryContext(ctx, `
 			SELECT m.rowid, m.subject, m.from_name, m.from_email, m.to_list, m.cc_list, m.snippet, m.body_text
 			FROM messages m
-			WHERE m.folder_id = ?
+			WHERE m.folder_id = ? AND m.rowid > ?
 			ORDER BY m.rowid
-			LIMIT ? OFFSET ?
-		`, folderID, batchSize, offset)
+			LIMIT ?
+		`, folderID, lastRowID, batchSize)
 		if err != nil {
 			return fmt.Errorf("failed to get messages for indexing: %w", err)
 		}
 
-		// Insert into FTS table
-		tx, err := f.db.BeginTx(ctx, nil)
-		if err != nil {
-			rows.Close()
-			return fmt.Errorf("failed to begin transaction: %w", err)
-		}
-
-		batchCount := 0
+		batch := make([]ftsBatchRow, 0, batchSize)
 		for rows.Next() {
 			var rowid int64
 			var subject, fromName, fromEmail, toList, ccList, snippet, bodyText sql.NullString
 
 			if err := rows.Scan(&rowid, &subject, &fromName, &fromEmail, &toList, &ccList, &snippet, &bodyText); err != nil {
 				rows.Close()
-				_ = tx.Rollback()
 				return fmt.Errorf("failed to scan message: %w", err)
 			}
+			batch = append(batch, ftsBatchRow{
+				rowid:     rowid,
+				subject:   subject.String,
+				fromName:  fromName.String,
+				fromEmail: fromEmail.String,
+				toList:    toList.String,
+				ccList:    ccList.String,
+				snippet:   snippet.String,
+				bodyText:  bodyText.String,
+			})
+			lastRowID = rowid
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to iterate messages for indexing: %w", err)
+		}
+		rows.Close()
 
-			// Check if already in FTS index (use INSERT OR REPLACE pattern)
-			// First delete if exists, then insert
+		if len(batch) == 0 {
+			break
+		}
+
+		tx, err := f.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("failed to begin transaction: %w", err)
+		}
+
+		for _, r := range batch {
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO messages_fts(messages_fts, rowid, subject, from_name, from_email, to_list, cc_list, snippet, body_text)
 				SELECT 'delete', ?, ?, ?, ?, ?, ?, ?, ?
 				WHERE EXISTS (SELECT 1 FROM messages_fts WHERE rowid = ?)
-			`, rowid, subject.String, fromName.String, fromEmail.String, toList.String, ccList.String, snippet.String, bodyText.String, rowid); err != nil {
-				logging.Debug().Err(err).Int64("rowid", rowid).Msg("FTS pre-delete failed (row may not exist)")
+			`, r.rowid, r.subject, r.fromName, r.fromEmail, r.toList, r.ccList, r.snippet, r.bodyText, r.rowid); err != nil {
+				logging.Debug().Err(err).Int64("rowid", r.rowid).Msg("FTS pre-delete failed (row may not exist)")
 			}
 
 			_, err = tx.ExecContext(ctx, `
 				INSERT OR IGNORE INTO messages_fts(rowid, subject, from_name, from_email, to_list, cc_list, snippet, body_text)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			`, rowid, subject.String, fromName.String, fromEmail.String, toList.String, ccList.String, snippet.String, bodyText.String)
+			`, r.rowid, r.subject, r.fromName, r.fromEmail, r.toList, r.ccList, r.snippet, r.bodyText)
 			if err != nil {
-				rows.Close()
 				_ = tx.Rollback()
 				return fmt.Errorf("failed to insert into FTS: %w", err)
 			}
-
-			batchCount++
 		}
-		rows.Close()
 
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("failed to commit FTS batch: %w", err)
 		}
 
-		indexed += batchCount
+		indexed += len(batch)
 
 		// Update progress
 		if err := f.updateIndexStatus(ctx, folderID, indexed, totalCount, false); err != nil {
@@ -237,8 +313,15 @@ func (f *FTSIndexer) IndexFolder(ctx context.Context, folderID string) error {
 			Int("total", totalCount).
 			Msg("FTS indexing progress")
 
+		if len(batch) < batchSize {
+			break
+		}
 		// Small delay to avoid blocking other operations
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-time.After(10 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	// Mark as complete
@@ -375,13 +458,12 @@ func (f *FTSIndexer) RebuildAllIndexes(ctx context.Context) error {
 		return fmt.Errorf("failed to clear all index statuses: %w", err)
 	}
 
-	// Clear the FTS table using the special 'delete-all' command
-	_, err = f.db.ExecContext(ctx, `INSERT INTO messages_fts(messages_fts) VALUES('delete-all')`)
-	if err != nil {
-		// Table might not exist yet or be empty, ignore
-		logging.Warn().Err(err).Msg("Failed to clear FTS table (may be expected if table is new)")
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`); err != nil {
+		return fmt.Errorf("failed to rebuild FTS index: %w", err)
+	}
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO messages_fts(messages_fts) VALUES('optimize')`); err != nil {
+		logging.Warn().Err(err).Msg("Failed to optimize FTS index after rebuild")
 	}
 
-	// Re-index all folders
-	return f.IndexAllFolders(ctx)
+	return f.syncFolderIndexStatuses(ctx)
 }

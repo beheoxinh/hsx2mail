@@ -19,11 +19,13 @@ import (
 	"golang.org/x/image/draw"
 )
 
-// MaxAcceptedBytes is a defensive cap on the raw input size we'll attempt to
-// decode. Real photos from a phone camera land in the 1-10 MB range; anything
-// over this is almost certainly something we shouldn't be loading into memory.
-// Callers can enforce their own smaller limits on top.
-const MaxAcceptedBytes = 32 * 1024 * 1024 // 32 MB
+const (
+	// MaxAcceptedBytes is a defensive cap on the raw input size we'll attempt to decode.
+	MaxAcceptedBytes = 32 * 1024 * 1024 // 32 MB
+	maxImageWidth    = 8192
+	maxImageHeight   = 8192
+	maxImagePixels   = 33_554_432 // 32 MP cap against PNG/WebP decompression bombs
+)
 
 // ResizeOptions parameterizes ResizeToJPEG. Zero values are sensible defaults.
 type ResizeOptions struct {
@@ -56,6 +58,17 @@ func ResizeToJPEG(raw []byte, opts ResizeOptions) ([]byte, string, error) {
 	quality := opts.Quality
 	if quality <= 0 {
 		quality = 85
+	}
+
+	// Inspect header dimensions before full pixel decode to block decompression bombs.
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, "", fmt.Errorf("imaging: decode config: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxImageWidth || cfg.Height > maxImageHeight ||
+		int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+		return nil, "", fmt.Errorf("imaging: image dimensions %dx%d exceed safe limits", cfg.Width, cfg.Height)
 	}
 
 	src, _, err := image.Decode(bytes.NewReader(raw))

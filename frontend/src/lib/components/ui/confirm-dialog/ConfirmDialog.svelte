@@ -34,16 +34,10 @@
   // way — without it, mail's Enter/Space dispatcher calls e.preventDefault()
   // on dialog buttons (they're not inside a `[data-pane="..."]` ancestor) and
   // the user can't activate Confirm/Cancel via keyboard.
-  let guarded = false
   $effect(() => {
-    if (open && !guarded) {
-      dialogGuardOpen()
-      guarded = true
-    }
-    if (!open && guarded) {
-      dialogGuardClose()
-      guarded = false
-    }
+    if (!open) return
+    dialogGuardOpen()
+    return () => dialogGuardClose()
   })
 
   function handleOpenChange(isOpen: boolean) {

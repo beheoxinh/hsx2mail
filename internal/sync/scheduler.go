@@ -360,6 +360,17 @@ func (s *Scheduler) isSyncDue(acc *account.Account) bool {
 	return elapsed >= interval
 }
 
+// getContext returns the scheduler's context safely under runningMu.
+func (s *Scheduler) getContext() context.Context {
+	s.runningMu.Lock()
+	ctx := s.ctx
+	s.runningMu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // syncAccountInbox syncs the INBOX for an account
 func (s *Scheduler) syncAccountInbox(acc *account.Account) {
 	// Prevent concurrent syncs for the same account
@@ -374,7 +385,7 @@ func (s *Scheduler) syncAccountInbox(acc *account.Account) {
 
 	// Create a cancellable context with timeout for this sync operation
 	// 30 minute timeout prevents syncs from running forever if connection hangs
-	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Minute)
+	ctx, cancel := context.WithTimeout(s.getContext(), 30*time.Minute)
 	s.syncCancelMu.Lock()
 	s.syncCancels[acc.ID] = cancel
 	s.syncCancelMu.Unlock()
@@ -529,17 +540,17 @@ func (s *Scheduler) syncAdditionalFolders(ctx context.Context, acc *account.Acco
 			continue
 		}
 
+		// A folder synced in a previous tick may be stale (mode switch, full sync
+		// default flip). Re-read BEFORE the LastSync throttle so fresh state is checked.
+		if fresh, gErr := s.folderStore.Get(f.ID); gErr == nil && fresh != nil {
+			f = fresh
+		}
+
 		// Throttle secondary folders: skip when synced recently. Core folders
 		// (Drafts, Sent) sync every tick since they can change on our own actions.
 		if folder.IsSecondaryFolder(f.Type) && f.LastSync != nil &&
 			time.Since(*f.LastSync) < secondaryInterval {
 			continue
-		}
-
-		// A folder synced in a previous tick may be stale (mode switch, full sync
-		// default flip). Re-read so the LastSync throttle above sees fresh state.
-		if fresh, gErr := s.folderStore.Get(f.ID); gErr == nil && fresh != nil {
-			f = fresh
 		}
 
 		// Check context
@@ -561,14 +572,15 @@ func (s *Scheduler) syncAdditionalFolders(ctx context.Context, acc *account.Acco
 			if folder.IsSecondaryFolder(f.Type) && f.LastSync == nil {
 				syncDays = 0
 			}
-			if syncErr := s.engine.SyncMessages(ctx, acc.ID, f.ID, syncDays, false); syncErr != nil {
+			syncErr := s.engine.SyncMessages(ctx, acc.ID, f.ID, syncDays, false)
+			if syncErr != nil {
 				if ctx.Err() == nil {
 					s.log.Warn().Err(syncErr).Str("folder", f.Path).Msg("Failed to sync additional folder")
 				}
 			}
 			// Notify completion for this folder
 			if s.syncCompletedCallback != nil {
-				s.syncCompletedCallback(acc.ID, f.ID, nil)
+				s.syncCompletedCallback(acc.ID, f.ID, syncErr)
 			}
 		}(f)
 	}
@@ -583,34 +595,24 @@ func (s *Scheduler) getAccountSyncFolders(acc *account.Account) ([]*folder.Folde
 	if acc.SyncFoldersEnabled {
 		return s.folderStore.ListSubscribed(acc.ID)
 	}
-	// Default: core folders + secondary folders (Trash/Spam/Archive/All/Starred/Important)
-	// so unread badges and message content stay accurate for every folder.
-	coreTypes := []folder.Type{folder.TypeInbox, folder.TypeDrafts, folder.TypeSent}
-	var folders []*folder.Folder
-	byID := make(map[string]bool)
-	for _, ft := range coreTypes {
-		f, err := s.folderStore.GetByType(acc.ID, ft)
-		if err != nil {
-			continue
-		}
-		if f != nil {
-			folders = append(folders, f)
-			byID[f.ID] = true
-		}
+	// Default: core folders (Inbox, Drafts, Sent) first + secondary folders
+	// (Trash/Spam/Archive/All/Starred/Important) from a single List query.
+	allFolders, err := s.folderStore.List(acc.ID)
+	if err != nil {
+		return nil, err
 	}
-	// Append secondary folders (dedupe)
-	allFolders, listErr := s.folderStore.List(acc.ID)
-	if listErr == nil {
-		for _, f := range allFolders {
-			if byID[f.ID] {
-				continue
-			}
+	var coreFolders, secondaryFolders []*folder.Folder
+	for _, f := range allFolders {
+		switch f.Type {
+		case folder.TypeInbox, folder.TypeDrafts, folder.TypeSent:
+			coreFolders = append(coreFolders, f)
+		default:
 			if folder.IsSecondaryFolder(f.Type) {
-				folders = append(folders, f)
+				secondaryFolders = append(secondaryFolders, f)
 			}
 		}
 	}
-	return folders, nil
+	return append(coreFolders, secondaryFolders...), nil
 }
 
 // TriggerSync manually triggers a sync for a specific account (non-blocking)
@@ -642,9 +644,19 @@ func (s *Scheduler) TriggerSyncAll() {
 		return
 	}
 
+	ctx := s.getContext()
 	for _, acc := range accounts {
 		if acc.Enabled {
-			go s.syncAccountInbox(acc)
+			acc := acc
+			go func() {
+				select {
+				case s.slots <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				defer func() { <-s.slots }()
+				s.syncAccountInbox(acc)
+			}()
 		}
 	}
 }
@@ -680,7 +692,7 @@ func (s *Scheduler) SyncAccountInboxBlocking(accountID string) (*NewMailInfo, er
 
 	// Create a cancellable context with timeout for this sync operation
 	// 30 minute timeout prevents syncs from running forever if connection hangs
-	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Minute)
+	ctx, cancel := context.WithTimeout(s.getContext(), 30*time.Minute)
 	s.syncCancelMu.Lock()
 	s.syncCancels[acc.ID] = cancel
 	s.syncCancelMu.Unlock()

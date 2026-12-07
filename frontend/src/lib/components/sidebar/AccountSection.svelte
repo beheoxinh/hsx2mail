@@ -78,13 +78,17 @@
     onSync?.()
   }
 
-  // Close menu when clicking outside
+  // Close menu when clicking outside (attach listener only while open)
   function handleClickOutside() {
     showMenu = false
   }
-</script>
 
-<svelte:window onclick={handleClickOutside} />
+  $effect(() => {
+    if (!showMenu) return
+    window.addEventListener('click', handleClickOutside)
+    return () => window.removeEventListener('click', handleClickOutside)
+  })
+</script>
 
 <div class="mb-2">
   <!-- Account Header -->

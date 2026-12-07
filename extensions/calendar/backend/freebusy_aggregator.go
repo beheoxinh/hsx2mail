@@ -2,30 +2,35 @@ package backend
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 )
 
-// fbCacheEntry is one (email, day) row in the 5-min TTL in-memory cache.
+// fbCacheEntry is one (email, window) row in the 5-min TTL in-memory cache.
 type fbCacheEntry struct {
 	blocks   []FreeBusyBlock
 	source   string
 	cachedAt time.Time
 }
 
-const fbCacheTTL = 5 * time.Minute
+const (
+	fbCacheTTL        = 5 * time.Minute
+	maxFBCacheEntries = 512
+)
 
 var (
 	fbCacheMu sync.Mutex
 	fbCache   = make(map[string]fbCacheEntry)
 )
 
-// fbCacheKey buckets by (email, calendar day). The 5-min TTL keeps results
-// fresh while letting a "Find a time" UI page through hours without
-// re-hitting the provider for every drag.
-func fbCacheKey(email string, dayUnix int64) string {
-	return strings.ToLower(strings.TrimSpace(email)) + "|" + time.Unix(dayUnix, 0).UTC().Format("2006-01-02")
+// fbCacheKey buckets by (email, from-day, to-day) so window length changes do not
+// collide in cache while intra-day drags still reuse cached busy blocks.
+func fbCacheKey(email string, fromUnix, toUnix int64) string {
+	fromDay := time.Unix(fromUnix, 0).UTC().Format("2006-01-02")
+	toDay := time.Unix(toUnix, 0).UTC().Format("2006-01-02")
+	return fmt.Sprintf("%s|%s|%s", strings.ToLower(strings.TrimSpace(email)), fromDay, toDay)
 }
 
 // QueryAggregatedFreeBusy is the API-level surface — gathers free/busy
@@ -79,11 +84,15 @@ func (a *API) QueryAggregatedFreeBusy(ctx context.Context, selfEmails, attendeeE
 		}
 
 		// Cache check.
-		key := fbCacheKey(email, fromUnix)
+		key := fbCacheKey(email, fromUnix, toUnix)
 		fbCacheMu.Lock()
 		cached, ok := fbCache[key]
+		if ok && time.Since(cached.cachedAt) >= fbCacheTTL {
+			delete(fbCache, key)
+			ok = false
+		}
 		fbCacheMu.Unlock()
-		if ok && time.Since(cached.cachedAt) < fbCacheTTL {
+		if ok {
 			out = append(out, FreeBusyResult{Email: email, Blocks: cached.blocks, Source: cached.source})
 			continue
 		}
@@ -130,10 +139,31 @@ func (a *API) QueryAggregatedFreeBusy(ctx context.Context, selfEmails, attendeeE
 			}
 		}
 
-		// Cache + emit. Empty blocks + empty source means "no data" — UI
-		// renders a tag rather than implicit free-across-the-board.
+		// Cache + emit (evicting expired / oldest entries when above cap).
 		fbCacheMu.Lock()
-		fbCache[key] = fbCacheEntry{blocks: blocks, source: src, cachedAt: time.Now()}
+		now := time.Now()
+		if len(fbCache) >= maxFBCacheEntries {
+			for k, v := range fbCache {
+				if now.Sub(v.cachedAt) >= fbCacheTTL {
+					delete(fbCache, k)
+				}
+			}
+			for len(fbCache) >= maxFBCacheEntries {
+				var oldestK string
+				var oldestT time.Time
+				for k, v := range fbCache {
+					if oldestK == "" || v.cachedAt.Before(oldestT) {
+						oldestK = k
+						oldestT = v.cachedAt
+					}
+				}
+				if oldestK == "" {
+					break
+				}
+				delete(fbCache, oldestK)
+			}
+		}
+		fbCache[key] = fbCacheEntry{blocks: blocks, source: src, cachedAt: now}
 		fbCacheMu.Unlock()
 
 		out = append(out, FreeBusyResult{Email: email, Blocks: blocks, Source: src})

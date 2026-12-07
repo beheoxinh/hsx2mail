@@ -956,12 +956,12 @@ func (a *API) listCardDAV(filter coreapi.ContactFilter) ([]coreapi.Contact, erro
 	if err != nil {
 		return nil, fmt.Errorf("contacts.ListContacts (carddav %s): %w", filter.SourceID, err)
 	}
-	out := make([]coreapi.Contact, 0, len(ids))
-	for _, id := range ids {
-		rec, err := a.localStore.GetRecord(id)
-		if err != nil {
-			continue
-		}
+	records, err := a.localStore.GetRecords(ids)
+	if err != nil {
+		return nil, fmt.Errorf("contacts.ListContacts (carddav %s): %w", filter.SourceID, err)
+	}
+	out := make([]coreapi.Contact, 0, len(records))
+	for _, rec := range records {
 		if rec == nil {
 			continue
 		}
@@ -1036,6 +1036,9 @@ func (a *API) ResizeContactPhoto(b64In string) (b64Out string, mediaType string,
 	b64In = strings.TrimSpace(b64In)
 	if b64In == "" {
 		return "", "", fmt.Errorf("contacts.ResizeContactPhoto: empty input")
+	}
+	if base64.StdEncoding.DecodedLen(len(b64In)) > imaging.MaxAcceptedBytes {
+		return "", "", fmt.Errorf("contacts.ResizeContactPhoto: input exceeds %d bytes", imaging.MaxAcceptedBytes)
 	}
 	raw, err := base64.StdEncoding.DecodeString(b64In)
 	if err != nil {

@@ -34,6 +34,8 @@
   // @ts-ignore - wailsjs bindings
   import { EventsOn } from '$wailsjs/runtime/runtime.js'
 
+  let eventUnsubs: (() => void)[] = []
+
   // Subscribe to `calendar:sync-complete` once, on mount.
   //
   // Also drains any pending deep link the host stashed before mounting
@@ -51,12 +53,14 @@
     // network-online / wake / sync tick. When it hits a 412 conflict, it
     // drops the pending row and publishes `calendar:write-conflict` —
     // surface a toast so the user knows to re-edit.
-    EventsOn('calendar:write-conflict', () => {
+    const u1 = EventsOn('calendar:write-conflict', () => {
       toasts.error($_('calendar.write.conflict'))
     })
-    EventsOn('calendar:write-queued', () => {
+    if (typeof u1 === 'function') eventUnsubs.push(u1)
+    const u2 = EventsOn('calendar:write-queued', () => {
       toasts.info($_('calendar.write.queued'))
     })
+    if (typeof u2 === 'function') eventUnsubs.push(u2)
 
     // Initial drain: a notification click that switched the rail to us
     // stashed its path in the buffer before our mount. Handle it now.
@@ -66,12 +70,13 @@
     // we're already the active rail tab, setActiveExtension('calendar')
     // is a no-op and onMount won't re-run. Listen for the host's
     // extension-open event here so we still navigate to the new event.
-    EventsOn('extension:open', (data: { extensionId: string; path: string }) => {
+    const u3 = EventsOn('extension:open', (data: { extensionId: string; path: string }) => {
       if (data.extensionId !== 'calendar') return
       // Drain the buffer so a future remount doesn't replay this path.
       consumePendingDeepLink('calendar')
       handleCalendarDeepLink(data.path)
     })
+    if (typeof u3 === 'function') eventUnsubs.push(u3)
   })
 
   function handleCalendarDeepLink(path: string | null | undefined) {
@@ -133,6 +138,8 @@
     calendarView.setViewKind('agenda')
   })
   onDestroy(() => {
+    for (const unsub of eventUnsubs) unsub()
+    eventUnsubs = []
     unregToday()
     unregPrev()
     unregNext()

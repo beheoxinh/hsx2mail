@@ -28,6 +28,8 @@ var discoveryPaths = []string{
 	"/.well-known/oauth-authorization-server",
 }
 
+var sharedDiscoveryClient = &http.Client{Timeout: 15 * time.Second}
+
 // DiscoverOIDC fetches OAuth/OIDC server metadata for the given issuer URL and returns
 // the endpoints Hsx2Mail needs. The issuer must be https (loopback hosts are allowed for
 // self-hosted testing). Returns an error if neither well-known path yields a document
@@ -48,10 +50,9 @@ func DiscoverOIDC(ctx context.Context, issuer string) (OIDCDiscovery, error) {
 		return OIDCDiscovery{}, fmt.Errorf("issuer URL must use https")
 	}
 
-	client := &http.Client{Timeout: 15 * time.Second}
 	var lastErr error
 	for _, p := range discoveryPaths {
-		doc, derr := fetchDiscovery(ctx, client, base+p)
+		doc, derr := fetchDiscovery(ctx, sharedDiscoveryClient, base+p)
 		if derr != nil {
 			lastErr = derr
 			continue

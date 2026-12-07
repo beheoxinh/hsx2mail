@@ -23,9 +23,14 @@ func (a *App) SearchContacts(query string, limit int) ([]*contact.Contact, error
 		return nil, err
 	}
 
-	// For OAuth accounts, also search Google Contacts API
+	// For OAuth accounts, also search Google Contacts API when local results
+	// did not already fill the caller's requested limit.
 	accounts, _ := a.accountStore.List()
 	for _, acc := range accounts {
+		remaining := limit - len(contacts)
+		if remaining <= 0 {
+			break
+		}
 		if acc.AuthType == account.AuthOAuth2 && strings.Contains(acc.IMAPHost, "gmail") {
 			// Get valid OAuth token
 			tokens, err := a.getValidOAuthToken(acc.ID)
@@ -35,7 +40,7 @@ func (a *App) SearchContacts(query string, limit int) ([]*contact.Contact, error
 			}
 
 			// Search Google Contacts
-			googleContacts, err := a.googleContactsClient.Search(tokens.AccessToken, query, limit-len(contacts))
+			googleContacts, err := a.googleContactsClient.Search(tokens.AccessToken, query, remaining)
 			if err != nil {
 				log.Warn().Err(err).Str("accountID", acc.ID).Msg("Google Contacts search failed")
 				continue

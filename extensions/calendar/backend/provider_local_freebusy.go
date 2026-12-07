@@ -56,7 +56,7 @@ func (a *API) queryLocalFreeBusy(_ context.Context, selfEmails []string, fromUni
 	if len(calendarIDs) == 0 {
 		return nil, nil
 	}
-	events, err := a.store.ListEventsForExpansion(calendarIDs)
+	events, err := a.store.ListEventsForExpansionInRange(calendarIDs, fromUnix, toUnix)
 	if err != nil {
 		return nil, err
 	}

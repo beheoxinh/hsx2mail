@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte'
   import Icon from '@iconify/svelte'
   import * as Dialog from '$lib/components/ui/dialog'
   import * as Select from '$lib/components/ui/select'
@@ -192,19 +193,26 @@
   let unsubscribeOAuthError: (() => void) | null = null
   let unsubscribeOAuthCancelled: (() => void) | null = null
 
+  function cleanupOAuthListeners() {
+    if (typeof unsubscribeOAuthStarted === 'function') unsubscribeOAuthStarted()
+    if (typeof unsubscribeOAuthSuccess === 'function') unsubscribeOAuthSuccess()
+    if (typeof unsubscribeOAuthError === 'function') unsubscribeOAuthError()
+    if (typeof unsubscribeOAuthCancelled === 'function') unsubscribeOAuthCancelled()
+    unsubscribeOAuthStarted = null
+    unsubscribeOAuthSuccess = null
+    unsubscribeOAuthError = null
+    unsubscribeOAuthCancelled = null
+  }
+
   $effect(() => {
-    // Cleanup previous listeners
-    unsubscribeOAuthStarted?.()
-    unsubscribeOAuthSuccess?.()
-    unsubscribeOAuthError?.()
-    unsubscribeOAuthCancelled?.()
+    cleanupOAuthListeners()
 
     if (open) {
       // Listen for OAuth started — captures the auth URL so the user can copy
       // it as a fallback if the browser doesn't open automatically
       unsubscribeOAuthStarted = EventsOn('contact-source-oauth:started', (data: { provider: string; authURL?: string }) => {
         oauthAuthURL = data.authURL || null
-      })
+      }) ?? null
 
       unsubscribeOAuthSuccess = EventsOn('contact-source-oauth:success', (data: { provider: string; email?: string }) => {
         if (data.provider) {
@@ -214,19 +222,23 @@
         void handleDiscover()
         oauthInProgress = false
         oauthAuthURL = null
-      })
+      }) ?? null
 
       unsubscribeOAuthError = EventsOn('contact-source-oauth:error', (data: { error: string; provider?: string }) => {
         console.error(data)
         oauthInProgress = false
         oauthAuthURL = null
         addToast({ type: 'error', message: $_('contactSource.oauthError') })
-      })
+      }) ?? null
 
       unsubscribeOAuthCancelled = EventsOn('contact-source-oauth:cancelled', () => {
         oauthInProgress = false
         oauthAuthURL = null
-      })
+      }) ?? null
+    }
+
+    return () => {
+      cleanupOAuthListeners()
     }
   })
 
@@ -234,6 +246,13 @@
   let oauthAuthURL = $state<string | null>(null)
   let oauthLinkCopied = $state(false)
   let oauthCopiedResetTimer: ReturnType<typeof setTimeout> | null = null
+  onDestroy(() => {
+    cleanupOAuthListeners()
+    if (oauthCopiedResetTimer) {
+      clearTimeout(oauthCopiedResetTimer)
+      oauthCopiedResetTimer = null
+    }
+  })
   async function handleCopyOAuthLink() {
     if (!oauthAuthURL) return
     try {

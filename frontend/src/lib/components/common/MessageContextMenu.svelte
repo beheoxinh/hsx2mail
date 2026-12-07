@@ -369,22 +369,26 @@
 </ContextMenuPrimitive.Root>
 
 <!-- Permanent Delete Confirmation Dialog -->
-<ConfirmDialog
-  bind:open={showDeleteConfirm}
-  title={$_('dialog.deletePermanently')}
-  description={$_('dialog.deleteDescription')}
-  confirmLabel={$_('dialog.confirmDeletePermanently')}
-  variant="destructive"
-  onConfirm={handleConfirmPermanentDelete}
-  onCancel={() => (showDeleteConfirm = false)}
-/>
+{#if showDeleteConfirm}
+  <ConfirmDialog
+    bind:open={showDeleteConfirm}
+    title={$_('dialog.deletePermanently')}
+    description={$_('dialog.deleteDescription')}
+    confirmLabel={$_('dialog.confirmDeletePermanently')}
+    variant="destructive"
+    onConfirm={handleConfirmPermanentDelete}
+    onCancel={() => (showDeleteConfirm = false)}
+  />
+{/if}
 
 <!-- Folder Picker Dialog -->
-<FolderPickerDialog
-  bind:open={showFolderPicker}
-  title={$_(folderPickerMode === 'move' ? 'contextMenu.moveTo' : 'contextMenu.copyTo')}
-  initialAccountId={accountId}
-  {accounts}
-  excludeFolderId={currentFolderId}
-  onSelect={handleFolderSelected}
-/>
+{#if showFolderPicker}
+  <FolderPickerDialog
+    bind:open={showFolderPicker}
+    title={$_(folderPickerMode === 'move' ? 'contextMenu.moveTo' : 'contextMenu.copyTo')}
+    initialAccountId={accountId}
+    {accounts}
+    excludeFolderId={currentFolderId}
+    onSelect={handleFolderSelected}
+  />
+{/if}

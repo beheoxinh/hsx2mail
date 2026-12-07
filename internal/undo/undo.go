@@ -137,6 +137,7 @@ func (s *Stack) cleanExpired() {
 		}
 	}
 	if i > 0 {
+		clear(s.commands[:i])
 		s.commands = s.commands[i:]
 	}
 }

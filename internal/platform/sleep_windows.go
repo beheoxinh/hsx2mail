@@ -67,6 +67,7 @@ type point struct {
 // WindowsSleepWakeMonitor monitors sleep/wake events on Windows
 // using a hidden message-only window receiving WM_POWERBROADCAST.
 type WindowsSleepWakeMonitor struct {
+	mu       sync.Mutex
 	events   chan SleepWakeEvent
 	stopChan chan struct{}
 	wg       sync.WaitGroup
@@ -84,11 +85,16 @@ func NewSleepWakeMonitor() SleepWakeMonitor {
 }
 
 // package-level singleton so the WndProc callback can reach the Go instance
-var windowsSleepMon *WindowsSleepWakeMonitor
+var (
+	windowsSleepMonMu sync.RWMutex
+	windowsSleepMon   *WindowsSleepWakeMonitor
+)
 
 func sleepWndProc(hwnd, umsg, wParam, lParam uintptr) uintptr {
 	if umsg == wmPowerBroadcast {
+		windowsSleepMonMu.RLock()
 		mon := windowsSleepMon
+		windowsSleepMonMu.RUnlock()
 		if mon != nil {
 			var isSleeping bool
 			switch wParam {
@@ -190,8 +196,14 @@ func (m *WindowsSleepWakeMonitor) Start(ctx context.Context) error {
 	}()
 
 	if err := <-ready; err != nil {
+		m.mu.Lock()
 		m.running = false
-		windowsSleepMon = nil
+		m.mu.Unlock()
+		windowsSleepMonMu.Lock()
+		if windowsSleepMon == m {
+			windowsSleepMon = nil
+		}
+		windowsSleepMonMu.Unlock()
 		log.Warn().Err(err).Msg("Failed to create sleep/wake monitor window")
 		return err
 	}
@@ -209,24 +221,32 @@ func (m *WindowsSleepWakeMonitor) Events() <-chan SleepWakeEvent {
 func (m *WindowsSleepWakeMonitor) Stop() error {
 	log := logging.WithComponent("sleep-wake")
 
+	m.mu.Lock()
 	if !m.running {
+		m.mu.Unlock()
 		return nil
 	}
-
 	m.running = false
+	tid := m.threadID
+	hwnd := m.hwnd
+	m.hwnd = 0
+	m.mu.Unlock()
 
 	// Post WM_QUIT to the message loop thread to unblock GetMessageW
 	const wmQuit = 0x0012
-	procPostThreadMessageW.Call(uintptr(m.threadID), wmQuit, 0, 0)
+	procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)
 
 	m.wg.Wait()
 
-	if m.hwnd != 0 {
-		procDestroyWindow.Call(m.hwnd)
-		m.hwnd = 0
+	if hwnd != 0 {
+		procDestroyWindow.Call(hwnd)
 	}
 
-	windowsSleepMon = nil
+	windowsSleepMonMu.Lock()
+	if windowsSleepMon == m {
+		windowsSleepMon = nil
+	}
+	windowsSleepMonMu.Unlock()
 
 	log.Info().Msg("Sleep/wake monitor stopped (Windows)")
 	return nil

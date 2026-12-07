@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/pem"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -343,21 +344,61 @@ func (s *Store) GetSenderCertPEMs(emails []string) (map[string]string, error) {
 		return result, nil
 	}
 
+	lowerToCallers := make(map[string][]string, len(emails))
+	uniqueLowers := make([]string, 0, len(emails))
+	for _, e := range emails {
+		l := strings.ToLower(strings.TrimSpace(e))
+		if l == "" {
+			continue
+		}
+		if _, seen := lowerToCallers[l]; !seen {
+			uniqueLowers = append(uniqueLowers, l)
+		}
+		lowerToCallers[l] = append(lowerToCallers[l], e)
+	}
+	if len(uniqueLowers) == 0 {
+		return result, nil
+	}
+
 	now := time.Now()
-	for _, email := range emails {
-		var certPEM string
-		var notAfter time.Time
-		err := s.db.QueryRow(`
-			SELECT cert_pem, not_after FROM smime_sender_certs
-			WHERE email = ? ORDER BY last_seen_at DESC LIMIT 1`, email,
-		).Scan(&certPEM, &notAfter)
+	const chunkSize = 400
+	for start := 0; start < len(uniqueLowers); start += chunkSize {
+		end := start + chunkSize
+		if end > len(uniqueLowers) {
+			end = len(uniqueLowers)
+		}
+		batch := uniqueLowers[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, l := range batch {
+			placeholders[i] = "?"
+			args[i] = l
+		}
+		q := fmt.Sprintf(`
+			SELECT LOWER(email), cert_pem, not_after
+			FROM smime_sender_certs
+			WHERE LOWER(email) IN (%s)
+			ORDER BY last_seen_at DESC`, strings.Join(placeholders, ","))
+		rows, err := s.db.Query(q, args...)
 		if err != nil {
 			continue
 		}
-		if now.After(notAfter) {
-			continue // Skip expired certs
+		for rows.Next() {
+			var emailLower, certPEM string
+			var notAfter time.Time
+			if err := rows.Scan(&emailLower, &certPEM, &notAfter); err != nil {
+				continue
+			}
+			if now.After(notAfter) {
+				continue
+			}
+			for _, orig := range lowerToCallers[emailLower] {
+				if _, exists := result[orig]; !exists {
+					result[orig] = certPEM
+				}
+			}
 		}
-		result[email] = certPEM
+		rows.Close()
 	}
 
 	return result, nil

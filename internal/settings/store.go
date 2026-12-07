@@ -809,7 +809,8 @@ func (s *Store) SetDarkComposerBody(enabled bool) error {
 // Used in main.go before wails.Run() when the full DB isn't initialized yet.
 // Returns false on any error (first run, missing DB, etc.).
 func ReadNativeTitleBar(dbPath string) bool {
-	db, err := sql.Open("sqlite", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return false
 	}

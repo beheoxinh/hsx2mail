@@ -32,12 +32,16 @@ const (
 	backendDirect
 )
 
+const maxTrackedNotifications = 256
+
 type linuxNotifier struct {
 	appName       string
 	conn          *dbus.Conn
 	clickHandler  ClickHandler
 	notifications map[string]NotificationData // Portal uses string IDs
+	portalOrder   []string
 	notifyIDs     map[uint32]NotificationData // Direct uses uint32 IDs
+	directOrder   []uint32
 	mu            sync.RWMutex
 	log           zerolog.Logger
 	cancel        context.CancelFunc
@@ -64,14 +68,17 @@ func newPlatformNotifier(appName string, useDirectDBus bool) Notifier {
 }
 
 func (n *linuxNotifier) Start(ctx context.Context) error {
-	var err error
-	n.conn, err = dbus.ConnectSessionBus()
+	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		return err
 	}
+	n.mu.Lock()
+	n.conn = conn
+	backend := n.backend
+	n.mu.Unlock()
 
 	// If direct D-Bus was explicitly requested, use it
-	if n.backend == backendDirect {
+	if backend == backendDirect {
 		n.log.Info().Msg("Using direct D-Bus notifications (--dbus-notify flag)")
 		return n.tryDirectBackend(ctx)
 	}
@@ -86,15 +93,22 @@ func (n *linuxNotifier) Start(ctx context.Context) error {
 }
 
 func (n *linuxNotifier) tryPortalBackend(ctx context.Context) error {
+	n.mu.RLock()
+	conn := n.conn
+	n.mu.RUnlock()
+	if conn == nil {
+		return fmt.Errorf("D-Bus connection closed")
+	}
+
 	// Check if portal is available
-	obj := n.conn.Object(dbusPortalDest, dbusPortalPath)
+	obj := conn.Object(dbusPortalDest, dbusPortalPath)
 	call := obj.Call("org.freedesktop.DBus.Peer.Ping", 0)
 	if call.Err != nil {
 		return fmt.Errorf("portal not available: %w", call.Err)
 	}
 
 	// Subscribe to portal signals
-	if err := n.conn.AddMatchSignal(
+	if err := conn.AddMatchSignal(
 		dbus.WithMatchObjectPath(dbusPortalPath),
 		dbus.WithMatchInterface(dbusPortalInterface),
 	); err != nil {
@@ -103,23 +117,32 @@ func (n *linuxNotifier) tryPortalBackend(ctx context.Context) error {
 
 	// Create cancellable context for signal handling
 	signalCtx, cancel := context.WithCancel(ctx)
+	n.mu.Lock()
 	n.cancel = cancel
+	n.backend = backendPortal
+	n.backendTested = true
+	n.mu.Unlock()
 
 	// Start listening for signals
 	signals := make(chan *dbus.Signal, 10)
-	n.conn.Signal(signals)
+	conn.Signal(signals)
 
-	go n.handleSignals(signalCtx, signals)
+	go n.handleSignals(signalCtx, conn, signals)
 
-	n.backend = backendPortal
-	n.backendTested = true
 	n.log.Info().Msg("Linux notification listener started (using portal)")
 	return nil
 }
 
 func (n *linuxNotifier) tryDirectBackend(ctx context.Context) error {
+	n.mu.RLock()
+	conn := n.conn
+	n.mu.RUnlock()
+	if conn == nil {
+		return fmt.Errorf("D-Bus connection closed")
+	}
+
 	// Subscribe to notification signals
-	if err := n.conn.AddMatchSignal(
+	if err := conn.AddMatchSignal(
 		dbus.WithMatchObjectPath(dbusNotifyPath),
 		dbus.WithMatchInterface(dbusNotifyInterface),
 	); err != nil {
@@ -128,26 +151,35 @@ func (n *linuxNotifier) tryDirectBackend(ctx context.Context) error {
 
 	// Create cancellable context for signal handling
 	signalCtx, cancel := context.WithCancel(ctx)
+	n.mu.Lock()
 	n.cancel = cancel
+	n.backend = backendDirect
+	n.backendTested = true
+	n.mu.Unlock()
 
 	// Start listening for signals
 	signals := make(chan *dbus.Signal, 10)
-	n.conn.Signal(signals)
+	conn.Signal(signals)
 
-	go n.handleSignals(signalCtx, signals)
+	go n.handleSignals(signalCtx, conn, signals)
 
-	n.backend = backendDirect
-	n.backendTested = true
 	n.log.Info().Msg("Linux notification listener started (using direct D-Bus)")
 	return nil
 }
 
 func (n *linuxNotifier) Stop() {
-	if n.cancel != nil {
-		n.cancel()
+	n.mu.Lock()
+	cancel := n.cancel
+	conn := n.conn
+	n.cancel = nil
+	n.conn = nil
+	n.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
 	}
-	if n.conn != nil {
-		n.conn.Close()
+	if conn != nil {
+		_ = conn.Close()
 	}
 	n.log.Info().Msg("Linux notification listener stopped")
 }
@@ -162,47 +194,56 @@ func (n *linuxNotifier) generateNotificationID() string {
 }
 
 func (n *linuxNotifier) Show(notif Notification) (uint32, error) {
-	if n.conn == nil {
-		// Fallback: not started, try to connect
+	n.mu.Lock()
+	conn := n.conn
+	if conn == nil {
 		var err error
-		n.conn, err = dbus.ConnectSessionBus()
+		conn, err = dbus.ConnectSessionBus()
 		if err != nil {
+			n.mu.Unlock()
 			return 0, err
 		}
+		n.conn = conn
 	}
+	tested := n.backendTested
+	backend := n.backend
+	n.mu.Unlock()
 
 	// If we haven't tested which backend works, try portal first
-	if !n.backendTested {
-		id, err := n.showPortal(notif)
+	if !tested {
+		id, err := n.showPortal(conn, notif)
 		if err != nil {
 			n.log.Debug().Err(err).Msg("Portal notification failed, falling back to direct D-Bus")
+			n.mu.Lock()
 			n.backend = backendDirect
 			n.backendTested = true
-			return n.showDirect(notif)
+			n.mu.Unlock()
+			return n.showDirect(conn, notif)
 		}
+		n.mu.Lock()
 		n.backendTested = true
+		n.mu.Unlock()
 		return id, nil
 	}
 
-	switch n.backend {
+	switch backend {
 	case backendPortal:
-		id, err := n.showPortal(notif)
+		id, err := n.showPortal(conn, notif)
 		if err != nil {
-			// Portal failed, try direct as fallback
 			n.log.Debug().Err(err).Msg("Portal notification failed, falling back to direct D-Bus")
+			n.mu.Lock()
 			n.backend = backendDirect
-			return n.showDirect(notif)
+			n.mu.Unlock()
+			return n.showDirect(conn, notif)
 		}
 		return id, nil
-	case backendDirect:
-		return n.showDirect(notif)
 	default:
-		return n.showDirect(notif)
+		return n.showDirect(conn, notif)
 	}
 }
 
-func (n *linuxNotifier) showPortal(notif Notification) (uint32, error) {
-	obj := n.conn.Object(dbusPortalDest, dbusPortalPath)
+func (n *linuxNotifier) showPortal(conn *dbus.Conn, notif Notification) (uint32, error) {
+	obj := conn.Object(dbusPortalDest, dbusPortalPath)
 
 	// Generate unique string ID for this notification
 	id := n.generateNotificationID()
@@ -227,9 +268,15 @@ func (n *linuxNotifier) showPortal(notif Notification) (uint32, error) {
 		return 0, call.Err
 	}
 
-	// Store notification data for click handling
+	// Store notification data for click handling (capped FIFO eviction).
 	n.mu.Lock()
 	n.notifications[id] = notif.Data
+	n.portalOrder = append(n.portalOrder, id)
+	for len(n.notifications) > maxTrackedNotifications && len(n.portalOrder) > 0 {
+		oldest := n.portalOrder[0]
+		n.portalOrder = n.portalOrder[1:]
+		delete(n.notifications, oldest)
+	}
 	n.mu.Unlock()
 
 	n.log.Debug().Str("id", id).Str("title", notif.Title).Msg("Notification shown via portal")
@@ -242,8 +289,8 @@ func (n *linuxNotifier) showPortal(notif Notification) (uint32, error) {
 	return numericID, nil
 }
 
-func (n *linuxNotifier) showDirect(notif Notification) (uint32, error) {
-	obj := n.conn.Object(dbusNotifyDest, dbusNotifyPath)
+func (n *linuxNotifier) showDirect(conn *dbus.Conn, notif Notification) (uint32, error) {
+	obj := conn.Object(dbusNotifyDest, dbusNotifyPath)
 
 	// Actions: "default" is the click action
 	actions := []string{"default", "Open"}
@@ -283,9 +330,15 @@ func (n *linuxNotifier) showDirect(notif Notification) (uint32, error) {
 		return 0, err
 	}
 
-	// Store notification data for click handling
+	// Store notification data for click handling (capped FIFO eviction).
 	n.mu.Lock()
 	n.notifyIDs[id] = notif.Data
+	n.directOrder = append(n.directOrder, id)
+	for len(n.notifyIDs) > maxTrackedNotifications && len(n.directOrder) > 0 {
+		oldest := n.directOrder[0]
+		n.directOrder = n.directOrder[1:]
+		delete(n.notifyIDs, oldest)
+	}
 	n.mu.Unlock()
 
 	n.log.Debug().Uint32("id", id).Str("title", notif.Title).Msg("Notification shown via direct D-Bus")
@@ -298,7 +351,8 @@ func (n *linuxNotifier) SetClickHandler(handler ClickHandler) {
 	n.mu.Unlock()
 }
 
-func (n *linuxNotifier) handleSignals(ctx context.Context, signals chan *dbus.Signal) {
+func (n *linuxNotifier) handleSignals(ctx context.Context, conn *dbus.Conn, signals chan *dbus.Signal) {
+	defer conn.RemoveSignal(signals)
 	for {
 		select {
 		case <-ctx.Done():
@@ -360,24 +414,26 @@ func (n *linuxNotifier) handlePortalAction(id string, action string) {
 		return
 	}
 
-	// Handle "default" action (click on notification or Open button)
+	// Handle "default" action (click on notification or Open button) asynchronously
+	// so handleSignals never stalls on the click handler.
 	if action == "default" && handler != nil {
 		n.log.Info().
 			Str("accountId", data.AccountID).
 			Str("folderId", data.FolderID).
 			Str("threadId", data.ThreadID).
 			Msg("Notification clicked, invoking handler")
-		handler(data)
+		go handler(data)
 	}
 
 	// Clean up
 	n.mu.Lock()
 	delete(n.notifications, id)
+	conn := n.conn
 	n.mu.Unlock()
 
 	// Remove the notification from the portal
-	if n.conn != nil {
-		obj := n.conn.Object(dbusPortalDest, dbusPortalPath)
+	if conn != nil {
+		obj := conn.Object(dbusPortalDest, dbusPortalPath)
 		obj.Call(dbusPortalInterface+".RemoveNotification", 0, id)
 	}
 }
@@ -396,14 +452,14 @@ func (n *linuxNotifier) handleDirectAction(id uint32, action string) {
 		return
 	}
 
-	// Handle "default" action (click on notification body)
+	// Handle "default" action (click on notification body) asynchronously.
 	if action == "default" && handler != nil {
 		n.log.Info().
 			Str("accountId", data.AccountID).
 			Str("folderId", data.FolderID).
 			Str("threadId", data.ThreadID).
 			Msg("Notification clicked, invoking handler")
-		handler(data)
+		go handler(data)
 	}
 
 	// Clean up

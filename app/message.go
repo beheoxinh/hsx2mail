@@ -37,8 +37,8 @@ func (a *App) GetMessageSource(messageID string) (string, error) {
 	log := logging.WithComponent("app")
 	log.Debug().Str("messageID", messageID).Msg("Fetching message source")
 
-	// Get the message to find the account, folder, and UID
-	msg, err := a.messageStore.Get(messageID)
+	// Get the message metadata to find the account, folder, and UID
+	msg, err := a.messageStore.GetHeader(messageID)
 	if err != nil {
 		return "", fmt.Errorf("failed to get message: %w", err)
 	}

@@ -2,14 +2,13 @@ package sync
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
-	"time"
 
 	"github.com/beheoxinh/hsx2mail/internal/folder"
 	imapPkg "github.com/beheoxinh/hsx2mail/internal/imap"
 	"github.com/beheoxinh/hsx2mail/internal/message"
 	"github.com/emersion/go-imap/v2"
+	"github.com/google/uuid"
 )
 
 // applyFlagsToMessage sets boolean flag fields on a Message from IMAP flags
@@ -159,5 +158,5 @@ func extractFolderName(path, delimiter string) string {
 
 // generateID generates a unique ID for attachments
 func generateID() string {
-	return fmt.Sprintf("%d", time.Now().UnixNano())
+	return uuid.New().String()
 }

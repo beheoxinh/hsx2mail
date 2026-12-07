@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
+
+var sharedWKDClient = &http.Client{Timeout: 5 * time.Second}
 
 // LookupWKD performs a Web Key Directory lookup for a given email address.
 // Returns the ASCII-armored public key if found, or empty string + nil error if not found.
@@ -24,18 +27,18 @@ func LookupWKD(email string) (string, error) {
 	hash := sha1.Sum([]byte(localpart))
 	encoded := zBase32Encode(hash[:])
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	escapedLocal := url.QueryEscape(localpart)
 
 	// Try direct method first: https://<domain>/.well-known/openpgpkey/hu/<hash>?l=<localpart>
-	directURL := fmt.Sprintf("https://%s/.well-known/openpgpkey/hu/%s?l=%s", domain, encoded, localpart)
-	armored, err := fetchWKD(client, directURL)
+	directURL := fmt.Sprintf("https://%s/.well-known/openpgpkey/hu/%s?l=%s", domain, encoded, escapedLocal)
+	armored, err := fetchWKD(sharedWKDClient, directURL)
 	if err == nil && armored != "" {
 		return armored, nil
 	}
 
 	// Try advanced method: https://openpgpkey.<domain>/.well-known/openpgpkey/<domain>/hu/<hash>?l=<localpart>
-	advancedURL := fmt.Sprintf("https://openpgpkey.%s/.well-known/openpgpkey/%s/hu/%s?l=%s", domain, domain, encoded, localpart)
-	armored, err = fetchWKD(client, advancedURL)
+	advancedURL := fmt.Sprintf("https://openpgpkey.%s/.well-known/openpgpkey/%s/hu/%s?l=%s", domain, domain, encoded, escapedLocal)
+	armored, err = fetchWKD(sharedWKDClient, advancedURL)
 	if err == nil && armored != "" {
 		return armored, nil
 	}

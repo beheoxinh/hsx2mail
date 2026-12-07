@@ -238,6 +238,8 @@ func (b *Badge) Start() error {
 // emit, and consumers differ on whether they replay state when the object
 // appears.
 func (b *Badge) publish(count uint32, urgent bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.conn == nil {
 		return
 	}
@@ -306,6 +308,8 @@ func (b *Badge) SetUrgent(urgent bool) {
 
 // Stop releases the exported objects and any owned name.
 func (b *Badge) Stop() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.conn == nil {
 		return
 	}

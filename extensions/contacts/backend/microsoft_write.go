@@ -182,6 +182,9 @@ func (w *MicrosoftContactsWriter) doJSON(ctx context.Context, method, urlStr str
 
 		case resp.StatusCode == http.StatusTooManyRequests, resp.StatusCode == http.StatusServiceUnavailable:
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			if retryAfter > 60*time.Second {
+				retryAfter = 60 * time.Second
+			}
 			resp.Body.Close()
 			if attempt == 1 {
 				return fmt.Errorf("microsoft graph: rate-limited after retry (status %d)", resp.StatusCode)
@@ -202,7 +205,7 @@ func (w *MicrosoftContactsWriter) doJSON(ctx context.Context, method, urlStr str
 
 		default:
 			defer resp.Body.Close()
-			data, _ := io.ReadAll(resp.Body)
+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 			return classifyMicrosoftError(resp.StatusCode, data)
 		}
 	}
@@ -233,6 +236,9 @@ func (w *MicrosoftContactsWriter) doBinary(ctx context.Context, method, urlStr, 
 
 		case resp.StatusCode == http.StatusTooManyRequests, resp.StatusCode == http.StatusServiceUnavailable:
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+			if retryAfter > 60*time.Second {
+				retryAfter = 60 * time.Second
+			}
 			resp.Body.Close()
 			if attempt == 1 {
 				return fmt.Errorf("microsoft graph: rate-limited after retry (status %d)", resp.StatusCode)
@@ -249,7 +255,7 @@ func (w *MicrosoftContactsWriter) doBinary(ctx context.Context, method, urlStr, 
 
 		default:
 			defer resp.Body.Close()
-			data, _ := io.ReadAll(resp.Body)
+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 			return classifyMicrosoftError(resp.StatusCode, data)
 		}
 	}

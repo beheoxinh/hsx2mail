@@ -16,7 +16,8 @@
   import { ConfirmDialog } from '$lib/components/ui/confirm-dialog'
   import MessageContextMenu from '$lib/components/common/MessageContextMenu.svelte'
   import { _ } from '$lib/i18n'
-  import { isDialogGuardActive } from '$lib/stores/dialogGuard'
+  import { isDialogGuardActive, onDialogGuardEmpty } from '$lib/stores/dialogGuard'
+  import { clearCache as clearInlineAttachmentCache } from '../../stores/inlineAttachmentCache'
   import { getShowViewerCircles, getDarkMailContent } from '$lib/stores/settings.svelte'
   import { getIsDarkActive } from '$lib/stores/theme.svelte'
   import { beginReadPending, clearReadPending, countReadFlips, isReadPending } from '$lib/stores/readStatus.svelte'
@@ -151,7 +152,6 @@
   // Debounce timer for refreshConversation (coalesces rapid sync events)
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
   let pendingRefresh: { tid: string; fid: string } | null = null
-  let dialogGuardInterval: ReturnType<typeof setInterval> | null = null
 
   // Event listener cleanup functions
   let cleanupFunctions: (() => void)[] = []
@@ -346,17 +346,19 @@
       window.removeEventListener('keydown', handleKeyDown)
     })
 
-    // Flush deferred refreshes once dialogs close
-    dialogGuardInterval = setInterval(() => {
+    // Flush deferred refreshes immediately when dialogs close (no polling timer)
+    cleanupFunctions.push(onDialogGuardEmpty(() => {
       if (pendingRefresh && !isDialogGuardActive()) {
         const { tid, fid } = pendingRefresh
         pendingRefresh = null
         scheduleRefresh(tid, fid)
       }
-    }, 500)
+    }))
   })
 
   onDestroy(() => {
+    clearInlineAttachmentCache()
+    for (const key of Object.keys(emailBodyRefs)) delete emailBodyRefs[key]
     // Clean up timers
     if (markAsReadTimer) {
       clearTimeout(markAsReadTimer)
@@ -366,9 +368,10 @@
       clearTimeout(refreshTimer)
       refreshTimer = null
     }
-    if (dialogGuardInterval) clearInterval(dialogGuardInterval)
     // Clean up all event listeners
-    cleanupFunctions.forEach(cleanup => cleanup())
+    cleanupFunctions.forEach(cleanup => {
+      if (typeof cleanup === 'function') cleanup()
+    })
   })
 
   // Load conversation when threadId changes
@@ -378,6 +381,8 @@
       clearTimeout(refreshTimer)
       refreshTimer = null
     }
+    clearInlineAttachmentCache()
+    for (const key of Object.keys(emailBodyRefs)) delete emailBodyRefs[key]
     messagesWithImagesLoaded.clear()
     darkMailOverrides = {}
     // Reset focused message on thread change so opening a thread starts fresh.
@@ -582,50 +587,59 @@
     })
   }
 
-  function processSMIMEMessages(messages: messageModels.Message[]) {
-    // Clear previous results
+  async function processSMIMEMessages(messages: messageModels.Message[]) {
+    const tid = threadId
     smimeResults = {}
     smimeLoading = new Set()
 
-    for (const msg of messages) {
-      if (!msg.hasSMIME) continue
-      smimeLoading = new Set([...smimeLoading, msg.id])
+    const targets = messages.filter(m => m.hasSMIME)
+    if (targets.length === 0) return
+    smimeLoading = new Set(targets.map(m => m.id))
 
-      ProcessSMIMEMessage(msg.id).then(result => {
+    await mapWithConcurrency(targets, 5, async (msg) => {
+      try {
+        const result = await ProcessSMIMEMessage(msg.id)
+        if (threadId !== tid) return
         smimeResults = { ...smimeResults, [msg.id]: result }
-        const next = new Set(smimeLoading)
-        next.delete(msg.id)
-        smimeLoading = next
-      }).catch(err => {
+      } catch (err) {
+        if (threadId !== tid) return
         console.error('Failed to process S/MIME message:', msg.id, err)
-        const next = new Set(smimeLoading)
-        next.delete(msg.id)
-        smimeLoading = next
-      })
-    }
+      } finally {
+        if (threadId === tid) {
+          const next = new Set(smimeLoading)
+          next.delete(msg.id)
+          smimeLoading = next
+        }
+      }
+    })
   }
 
   // Process PGP messages on-view (verify/decrypt fresh each time)
-  function processPGPMessages(messages: messageModels.Message[]) {
+  async function processPGPMessages(messages: messageModels.Message[]) {
+    const tid = threadId
     pgpResults = {}
     pgpLoading = new Set()
 
-    for (const msg of messages) {
-      if (!msg.hasPGP) continue
-      pgpLoading = new Set([...pgpLoading, msg.id])
+    const targets = messages.filter(m => m.hasPGP)
+    if (targets.length === 0) return
+    pgpLoading = new Set(targets.map(m => m.id))
 
-      ProcessPGPMessage(msg.id).then(result => {
+    await mapWithConcurrency(targets, 5, async (msg) => {
+      try {
+        const result = await ProcessPGPMessage(msg.id)
+        if (threadId !== tid) return
         pgpResults = { ...pgpResults, [msg.id]: result }
-        const next = new Set(pgpLoading)
-        next.delete(msg.id)
-        pgpLoading = next
-      }).catch(err => {
+      } catch (err) {
+        if (threadId !== tid) return
         console.error('Failed to process PGP message:', msg.id, err)
-        const next = new Set(pgpLoading)
-        next.delete(msg.id)
-        pgpLoading = next
-      })
-    }
+      } finally {
+        if (threadId === tid) {
+          const next = new Set(pgpLoading)
+          next.delete(msg.id)
+          pgpLoading = next
+        }
+      }
+    })
   }
 
   // Schedule marking messages as read based on user's delay setting
@@ -779,9 +793,11 @@
 
   // Re-fetch conversation to pick up flag changes (star, read) from external actions
   export async function refreshFlags() {
-    if (!threadId || !folderId) return
+    if (!threadId || !folderId || !conversation) return
+    const tid = threadId
     try {
-      conversation = await GetConversation(threadId, folderId)
+      const updated = await GetConversation(threadId, folderId)
+      if (threadId === tid) conversation = updated
     } catch {
       // Silent — flag refresh is best-effort
     }
@@ -931,7 +947,16 @@
 
     // Toggle based on current state - star if any unstarred, unstar if all starred
     const wasAllStarred = conversation.messages.every(m => m.isStarred)
+    const nextStarred = !wasAllStarred
+    const prevStarredStates = conversation.messages.map(m => m.isStarred)
+    const prevConvStarred = conversation.isStarred
     const messageIds = conversation.messages.map(m => m.id)
+
+    for (const m of conversation.messages) {
+      m.isStarred = nextStarred
+    }
+    conversation.isStarred = nextStarred
+    conversation = conversation
 
     try {
       if (wasAllStarred) {
@@ -942,10 +967,16 @@
         await Star(messageIds)
         toasts.success($_('toast.starred'))
       }
-      conversation = await GetConversation(threadId, folderId)
       onActionComplete?.()
     } catch (err) {
       console.error('Star toggle failed:', err)
+      if (conversation?.messages) {
+        conversation.messages.forEach((m, idx) => {
+          if (idx < prevStarredStates.length) m.isStarred = prevStarredStates[idx]
+        })
+        conversation.isStarred = prevConvStarred
+        conversation = conversation
+      }
       toasts.error($_('toast.failedToUpdateStar'))
     }
   }

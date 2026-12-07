@@ -47,10 +47,15 @@
     const _version = getUIStateVersion()
 
     const newExpanded: Record<string, boolean> = {}
+    let changed = Object.keys(expandedAccounts).length !== accountStore.accounts.length
     for (const acc of accountStore.accounts) {
-      newExpanded[acc.account.id] = isAccountExpanded(acc.account.id)
+      const val = isAccountExpanded(acc.account.id)
+      newExpanded[acc.account.id] = val
+      if (expandedAccounts[acc.account.id] !== val) changed = true
     }
-    expandedAccounts = newExpanded
+    if (changed) {
+      expandedAccounts = newExpanded
+    }
   })
 
   // Toggle account expansion (default expanded=true; ?? true keeps
@@ -97,7 +102,13 @@
         hasStale = true
       }
     }
-    collapsedFolders = newCollapsed
+    const prevKeys = Object.keys(collapsedFolders)
+    const nextKeys = Object.keys(newCollapsed)
+    const collapsedChanged = prevKeys.length !== nextKeys.length ||
+      nextKeys.some(k => collapsedFolders[k] !== newCollapsed[k])
+    if (collapsedChanged) {
+      collapsedFolders = newCollapsed
+    }
 
     // Persist cleaned state if stale entries were pruned
     if (hasStale) {
@@ -177,8 +188,12 @@
     }
   })
 
-  // Load unified inbox unread count
+  // Load unified inbox unread count (skip RPC when single-account hides unified inbox)
   async function loadUnifiedInboxCount() {
+    if (accountStore.accounts.length <= 1) {
+      unifiedUnreadCount = 0
+      return
+    }
     try {
       const count = await GetUnifiedInboxUnreadCount()
       unifiedUnreadCount = count
@@ -187,28 +202,25 @@
     }
   }
 
-  // Get accounts with their inbox folders for unified inbox section
-  function getAccountsWithInbox() {
-    return accountStore.accounts.map(acc => {
-      // Find the inbox folder in the folder tree
-      const findInbox = (folders: folder.FolderTree[]): folder.Folder | null => {
-        for (const f of folders) {
-          if (f.folder?.type === 'inbox') {
-            return f.folder
-          }
-          if (f.children) {
-            const found = findInbox(f.children)
-            if (found) return found
-          }
+  // Memoize accounts with their inbox folders for unified inbox section
+  const accountsWithInbox = $derived.by(() => {
+    const findInbox = (folders: folder.FolderTree[]): folder.Folder | null => {
+      for (const f of folders) {
+        if (f.folder?.type === 'inbox') {
+          return f.folder
         }
-        return null
+        if (f.children) {
+          const found = findInbox(f.children)
+          if (found) return found
+        }
       }
-      return {
-        account: acc.account,
-        inbox: findInbox(acc.folders || [])
-      }
-    })
-  }
+      return null
+    }
+    return accountStore.accounts.map(acc => ({
+      account: acc.account,
+      inbox: findInbox(acc.folders || []),
+    }))
+  })
 
   // Handle unified inbox selection (All Inboxes)
   function handleUnifiedInboxSelect() {
@@ -573,7 +585,7 @@
       <!-- Unified Inbox Section (only show if more than 1 account) -->
       {#if accountStore.accounts.length > 1}
         <UnifiedInboxSection
-          accounts={getAccountsWithInbox()}
+          accounts={accountsWithInbox}
           {unifiedUnreadCount}
           {selectedAccountId}
           {selectedFolderId}

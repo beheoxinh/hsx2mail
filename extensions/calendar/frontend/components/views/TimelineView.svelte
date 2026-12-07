@@ -445,6 +445,8 @@
     return 'move'
   }
 
+  let cachedDayColRects: { idx: number; left: number; right: number }[] = []
+
   function onBlockPointerDown(block: TimedBlock, colIdx: number, e: PointerEvent) {
     // Recurring events use the dialog path (RecurrenceScopeDialog →
     // composer). Drag would need to fire a modal mid-gesture, which is
@@ -466,6 +468,21 @@
 
     btn.setPointerCapture(e.pointerId)
     e.preventDefault()
+
+    if (mode === 'move' && dates.length > 1) {
+      const colEls = document.querySelectorAll<HTMLElement>('[data-day-col]')
+      const rects: { idx: number; left: number; right: number }[] = []
+      for (let i = 0; i < colEls.length; i++) {
+        const idx = Number(colEls[i].dataset.dayCol)
+        if (!Number.isNaN(idx)) {
+          const r = colEls[i].getBoundingClientRect()
+          rects.push({ idx, left: r.left, right: r.right })
+        }
+      }
+      cachedDayColRects = rects
+    } else {
+      cachedDayColRects = []
+    }
 
     dragState = {
       instanceId: block.instance.id,
@@ -520,13 +537,10 @@
 
     // Column drift only for move mode + WeekView (multi-column).
     let newColIdx = ds.originColIdx
-    if (ds.mode === 'move' && dates.length > 1) {
-      const colEls = document.querySelectorAll<HTMLElement>('[data-day-col]')
-      for (let i = 0; i < colEls.length; i++) {
-        const r = colEls[i].getBoundingClientRect()
-        if (e.clientX >= r.left && e.clientX <= r.right) {
-          const idx = Number(colEls[i].dataset.dayCol)
-          if (!Number.isNaN(idx)) newColIdx = idx
+    if (ds.mode === 'move' && cachedDayColRects.length > 0) {
+      for (const col of cachedDayColRects) {
+        if (e.clientX >= col.left && e.clientX <= col.right) {
+          newColIdx = col.idx
           break
         }
       }
@@ -545,6 +559,7 @@
   }
 
   function onWindowPointerUp(_e: PointerEvent) {
+    cachedDayColRects = []
     const ds = dragState
     if (!ds) return
 

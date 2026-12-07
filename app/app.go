@@ -199,7 +199,7 @@ type App struct {
 	// main app. False until Startup completes. The boot splash in
 	// index.html stays visible while ready is false; flipping it true is
 	// what lets main.ts proceed to mount(App). See IsReady().
-	ready bool
+	ready atomic.Bool
 
 	// Paths
 	paths *platform.Paths
@@ -285,7 +285,8 @@ type App struct {
 	// Dock, Ubuntu Dock, Dash to Panel) so the dock icon can show a badge.
 	// Inert on stock GNOME, which has no badge API; failures are logged and
 	// ignored, never fatal.
-	launcherBadge *launcherbadge.Badge
+	launcherBadgeMu goSync.Mutex
+	launcherBadge   *launcherbadge.Badge
 
 	// IPC for multi-window support (composer windows)
 	ipcServer   ipc.Server
@@ -293,6 +294,9 @@ type App struct {
 
 	// OAuth2 manager
 	oauth2Manager *oauth2.Manager
+
+	// Protects pending OAuth state across background callback goroutines and UI calls.
+	oauthMu goSync.Mutex
 
 	// Temporary OAuth token storage (for pending account creation)
 	pendingOAuthTokens *oauth2.TokenResponse
@@ -324,16 +328,23 @@ type App struct {
 	ftsIndexer *message.FTSIndexer
 
 	// Sync management - tracks active syncs per account for cancel-and-restart
-	syncContexts    map[string]context.CancelFunc // keyed by "accountID:folderID"
-	syncLastRequest map[string]time.Time          // last sync request time for debounce
-	syncCancelled   bool                          // set by CancelAllSyncs to stop SyncAllComplete loop
-	wakeSyncing     bool                          // guards syncAfterWake against concurrent calls
-	syncMu          goSync.Mutex                  // protects sync maps
+	syncContexts    map[string]syncEntry // keyed by "accountID:folderID"
+	syncSeq         atomic.Uint64
+	syncLastRequest map[string]time.Time // last sync request time for debounce
+	syncCancelled   bool                 // set by CancelAllSyncs to stop SyncAllComplete loop
+	wakeSyncing     bool                 // guards syncAfterWake against concurrent calls
+	syncMu          goSync.Mutex         // protects sync maps
 
 	// IDLE new-mail events that arrived while a sync owned the same inbox,
 	// parked for a bounded retry (see requestIdleResync in background.go).
+	// Also tracks in-flight IDLE new-mail syncs per account for coalescing.
 	// Guarded by syncMu.
-	idleResyncPending map[string]idleResyncEntry
+	idleResyncPending  map[string]idleResyncEntry
+	idleNewMailActive  map[string]bool
+	idleNewMailPending map[string]imap.MailEvent
+
+	// Bounds concurrent background body-fetch goroutines across accounts.
+	bodyFetchSem chan struct{}
 
 	// Suppresses the IDLE echo of our own flag writes: when Hsx2Mail STOREs a flag
 	// change it stamps the account here, so the incoming IDLE FETCH echo of that
@@ -383,14 +394,28 @@ type App struct {
 	startHiddenOverride atomic.Bool
 
 	// Window hidden state (background mode)
-	windowHidden bool
+	windowHidden atomic.Bool
+}
+
+type syncEntry struct {
+	cancel context.CancelFunc
+	id     uint64
 }
 
 // NewApp creates a new App application struct
 func NewApp(debugModeFn func() bool, useDirectDBus bool) *App {
 	return &App{
-		debugMode:     debugModeFn,
-		useDirectDBus: useDirectDBus,
+		debugMode:          debugModeFn,
+		useDirectDBus:      useDirectDBus,
+		syncContexts:       make(map[string]syncEntry),
+		syncLastRequest:    make(map[string]time.Time),
+		idleResyncPending:  make(map[string]idleResyncEntry),
+		idleNewMailActive:  make(map[string]bool),
+		idleNewMailPending: make(map[string]imap.MailEvent),
+		bodyFetchSem:       make(chan struct{}, 4),
+		ownFlagChangeAt:    make(map[string]time.Time),
+		draftSyncContexts:  make(map[string]context.CancelFunc),
+		draftSyncDone:      make(map[string]chan struct{}),
 	}
 }
 
@@ -503,6 +528,10 @@ func (a *App) Preflight() error {
 	}
 	log.Info().Msg("Database migrations complete")
 
+	if err := db.MaintainStorage(); err != nil {
+		log.Warn().Err(err).Msg("Database storage maintenance failed (continuing)")
+	}
+
 	credStore, err := credentials.NewStore(db.DB, paths.Data)
 	if err != nil {
 		return fmt.Errorf("init credential store: %w", err)
@@ -551,7 +580,7 @@ func (a *App) Preflight() error {
 }
 
 // shuttingDown tracks if shutdown has been initiated to prevent multiple triggers
-var shuttingDown bool
+var shuttingDown atomic.Bool
 
 // Startup is called when the app starts
 func (a *App) Startup(ctx context.Context) {
@@ -791,6 +820,40 @@ func (a *App) Startup(ctx context.Context) {
 	// Initialize Google Contacts client for OAuth account contact search
 	a.googleContactsClient = contact.NewGoogleContactsClient()
 
+	// Ensure tracking maps and semaphores are initialized before any background goroutines start.
+	a.syncMu.Lock()
+	if a.syncContexts == nil {
+		a.syncContexts = make(map[string]syncEntry)
+	}
+	if a.syncLastRequest == nil {
+		a.syncLastRequest = make(map[string]time.Time)
+	}
+	if a.idleResyncPending == nil {
+		a.idleResyncPending = make(map[string]idleResyncEntry)
+	}
+	if a.idleNewMailActive == nil {
+		a.idleNewMailActive = make(map[string]bool)
+	}
+	if a.idleNewMailPending == nil {
+		a.idleNewMailPending = make(map[string]imap.MailEvent)
+	}
+	if a.bodyFetchSem == nil {
+		a.bodyFetchSem = make(chan struct{}, 4)
+	}
+	if a.draftSyncContexts == nil {
+		a.draftSyncContexts = make(map[string]context.CancelFunc)
+	}
+	if a.draftSyncDone == nil {
+		a.draftSyncDone = make(map[string]chan struct{})
+	}
+	a.syncMu.Unlock()
+
+	a.ownFlagMu.Lock()
+	if a.ownFlagChangeAt == nil {
+		a.ownFlagChangeAt = make(map[string]time.Time)
+	}
+	a.ownFlagMu.Unlock()
+
 	// Initialize IPC for multi-window support
 	a.initIPC(ctx)
 
@@ -807,14 +870,6 @@ func (a *App) Startup(ctx context.Context) {
 
 	// Initialize FTS indexer for full-text search
 	a.ftsIndexer = message.NewFTSIndexer(db.DB)
-
-	// Initialize sync context tracking for cancel-and-restart
-	a.syncContexts = make(map[string]context.CancelFunc)
-	a.syncLastRequest = make(map[string]time.Time)
-	a.idleResyncPending = make(map[string]idleResyncEntry)
-	a.ownFlagChangeAt = make(map[string]time.Time)
-	a.draftSyncContexts = make(map[string]context.CancelFunc)
-	a.draftSyncDone = make(map[string]chan struct{})
 
 	// IMPORTANT: backend-ready signal. The frontend's main.ts waits for the
 	// "app:ready" event (with IsReady() as a one-shot fallback) and will NOT
@@ -834,7 +889,7 @@ func (a *App) Startup(ctx context.Context) {
 	// under high call rates on Linux/webkit2gtk and Flatpak. So: event for
 	// the normal case, IsReady for the "event fired before listener
 	// registered" race.
-	a.ready = true
+	a.ready.Store(true)
 	wailsRuntime.EventsEmit(a.ctx, "app:ready")
 
 	// Initialize desktop notifications with click handling
@@ -872,7 +927,11 @@ func (a *App) Startup(ctx context.Context) {
 	// Start background FTS indexing after a short delay to let initial sync complete
 	go func() {
 		defer recoverPanic("app", "FTS indexing")
-		time.Sleep(5 * time.Second)
+		select {
+		case <-time.After(5 * time.Second):
+		case <-ctx.Done():
+			return
+		}
 		log.Info().Msg("Starting background FTS indexing")
 		wailsRuntime.EventsEmit(ctx, "fts:indexing", map[string]interface{}{
 			"status": "started",
@@ -911,12 +970,12 @@ func (a *App) Startup(ctx context.Context) {
 // IPC bridge. The frontend should use EventsOn('app:ready', ...) for the
 // normal path; IsReady() is a one-shot check only.
 func (a *App) IsReady() bool {
-	return a.ready
+	return a.ready.Load()
 }
 
 // BeforeClose is called when the window is about to close (e.g., OS close signal)
 func (a *App) BeforeClose(ctx context.Context) bool {
-	if shuttingDown {
+	if shuttingDown.Load() {
 		return false
 	}
 
@@ -926,15 +985,16 @@ func (a *App) BeforeClose(ctx context.Context) bool {
 		log := logging.WithComponent("app")
 		log.Info().Msg("Window close requested, hiding to background")
 		wailsRuntime.WindowHide(a.ctx)
-		a.windowHidden = true
+		a.windowHidden.Store(true)
 		return true
 	}
 
 	// Normal shutdown flow
+	if !shuttingDown.CompareAndSwap(false, true) {
+		return false
+	}
 	log := logging.WithComponent("app")
 	log.Info().Msg("Window close requested, showing shutdown overlay")
-
-	shuttingDown = true
 
 	// Emit event to show shutdown overlay
 	wailsRuntime.EventsEmit(a.ctx, "app:shutting-down")
@@ -965,7 +1025,7 @@ func (a *App) ShowWindow() {
 
 	wailsRuntime.WindowUnminimise(a.ctx)
 	wailsRuntime.WindowShow(a.ctx)
-	a.windowHidden = false
+	a.windowHidden.Store(false)
 
 	// Emit event so frontend can also attempt to focus
 	wailsRuntime.EventsEmit(a.ctx, "window:show")
@@ -980,15 +1040,14 @@ func (a *App) CloseWindow() {
 		log := logging.WithComponent("app")
 		log.Info().Msg("Window close requested, hiding to background")
 		wailsRuntime.WindowHide(a.ctx)
-		a.windowHidden = true
+		a.windowHidden.Store(true)
 		return
 	}
 
 	// Normal shutdown flow
-	if shuttingDown {
+	if !shuttingDown.CompareAndSwap(false, true) {
 		return
 	}
-	shuttingDown = true
 
 	log := logging.WithComponent("app")
 	log.Info().Msg("Window close requested, shutting down")
@@ -1003,10 +1062,9 @@ func (a *App) CloseWindow() {
 // QuitApp forces a real quit, bypassing background mode.
 // Used by frontend or future tray menu to actually exit.
 func (a *App) QuitApp() {
-	if shuttingDown {
+	if !shuttingDown.CompareAndSwap(false, true) {
 		return
 	}
-	shuttingDown = true
 
 	log := logging.WithComponent("app")
 	log.Info().Msg("Quit requested")
@@ -1036,10 +1094,9 @@ func (a *App) GetStartHiddenActive() bool {
 
 // InitiateShutdown triggers the application quit (called from frontend)
 func (a *App) InitiateShutdown() {
-	if shuttingDown {
+	if !shuttingDown.CompareAndSwap(false, true) {
 		return
 	}
-	shuttingDown = true
 
 	log := logging.WithComponent("app")
 	log.Info().Msg("Initiating shutdown")
@@ -1049,6 +1106,10 @@ func (a *App) InitiateShutdown() {
 // Shutdown is called when the app is closing
 func (a *App) Shutdown(ctx context.Context) {
 	log := logging.WithComponent("app")
+	shuttingDown.Store(true)
+
+	// Cancel in-flight manual/IDLE syncs early so workers unwind cleanly.
+	a.CancelAllSyncs()
 
 	// Drop the tray icon first so the shell does not keep a live indicator
 	// pointing at a process that is going away.
@@ -1126,6 +1187,16 @@ func (a *App) Shutdown(ctx context.Context) {
 		log.Info().Msg("CardDAV scheduler stopped")
 	}
 
+	// Tear down registered extension hooks and calendar background workers before
+	// closing stores/databases.
+	for i := len(a.extensionUnregs) - 1; i >= 0; i-- {
+		if a.extensionUnregs[i] != nil {
+			a.extensionUnregs[i]()
+		}
+	}
+	a.extensionUnregs = nil
+	extcalendarbe.ShutdownBridge(a.CalendarBridge)
+
 	// Close all IMAP connections
 	if a.imapPool != nil {
 		a.imapPool.CloseAll()
@@ -1133,6 +1204,12 @@ func (a *App) Shutdown(ctx context.Context) {
 	}
 
 	if a.db != nil {
+		if err := a.db.Checkpoint(); err != nil {
+			log.Warn().Err(err).Msg("Final WAL checkpoint failed")
+		}
+		if err := a.db.Optimize(); err != nil {
+			log.Debug().Err(err).Msg("Final PRAGMA optimize failed")
+		}
 		a.db.Close()
 		log.Info().Msg("Database closed")
 	}
@@ -1278,6 +1355,8 @@ func (a *App) OpenURL(url string) error {
 		log.Error().Err(err).Str("url", url).Msg("Failed to open URL in browser")
 		return fmt.Errorf("failed to open URL: %w", err)
 	}
+	// Reap the browser launcher process so it does not linger as a zombie.
+	go func() { _ = cmd.Wait() }()
 
 	log.Debug().Str("url", url).Msg("Successfully started browser process")
 	return nil

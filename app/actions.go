@@ -689,16 +689,18 @@ func (a *App) moveMessagesToIMAP(messages []*message.Message, sourceFolderID str
 	// (DELETE without COPY). Messages without copies need a real move (COPY + DELETE).
 	var moveUIDs, labelRemovalUIDs []goImap.UID
 	if isGmail && destIsTrashOrSpam {
+		mids := make([]string, 0, len(messages))
 		for _, m := range messages {
-			hasCopies := false
 			if m.MessageID != "" {
-				var copyErr error
-				hasCopies, copyErr = a.messageStore.HasCopiesInOtherFolders(m.MessageID, sourceFolderID, accountID)
-				if copyErr != nil {
-					log.Warn().Err(copyErr).Str("messageID", m.MessageID).Msg("Failed to check for copies, treating as sole copy")
-				}
+				mids = append(mids, m.MessageID)
 			}
-			if hasCopies {
+		}
+		copiesMap, copyErr := a.messageStore.HasCopiesInOtherFoldersBatch(accountID, sourceFolderID, mids)
+		if copyErr != nil {
+			log.Warn().Err(copyErr).Msg("Failed to batch check for copies, treating as sole copies")
+		}
+		for _, m := range messages {
+			if m.MessageID != "" && copiesMap[m.MessageID] {
 				labelRemovalUIDs = append(labelRemovalUIDs, goImap.UID(m.UID))
 				continue
 			}
@@ -1025,16 +1027,26 @@ func (a *App) gmailTrashOrSpam(messageIDs []string, destFolder *folder.Folder) (
 	accountID := allMessages[0].AccountID
 
 	// Partition: copies (exist in other folders) vs non-copies (sole copy)
+	// Group by source folderID so batch copy checks exclude the right folder.
+	midsByFolder := make(map[string][]string)
+	for _, m := range allMessages {
+		if m.MessageID != "" {
+			midsByFolder[m.FolderID] = append(midsByFolder[m.FolderID], m.MessageID)
+		}
+	}
+	copiesByFolder := make(map[string]map[string]bool, len(midsByFolder))
+	for fID, mids := range midsByFolder {
+		cpMap, cpErr := a.messageStore.HasCopiesInOtherFoldersBatch(accountID, fID, mids)
+		if cpErr != nil {
+			log.Warn().Err(cpErr).Str("folderID", fID).Msg("Failed to batch check for copies, treating as sole copies")
+		}
+		copiesByFolder[fID] = cpMap
+	}
+
 	var copyIDs, nonCopyIDs []string
 	var copyMsgs []*message.Message
 	for _, m := range allMessages {
-		hasCopies := false
-		if m.MessageID != "" {
-			hasCopies, err = a.messageStore.HasCopiesInOtherFolders(m.MessageID, m.FolderID, accountID)
-			if err != nil {
-				log.Warn().Err(err).Str("messageID", m.MessageID).Msg("Failed to check for copies, treating as sole copy")
-			}
-		}
+		hasCopies := m.MessageID != "" && copiesByFolder[m.FolderID][m.MessageID]
 		if hasCopies {
 			copyIDs = append(copyIDs, m.ID)
 			copyMsgs = append(copyMsgs, m)
@@ -1346,6 +1358,23 @@ func (a *App) deleteMessagesFromIMAP(messages []*message.Message, folderID strin
 	accountID := messages[0].AccountID
 	isGmail := a.isGmailAccount(accountID)
 
+	var gmailCopies map[string]bool
+	if isGmail {
+		mids := make([]string, 0, len(messages))
+		for _, m := range messages {
+			if m.MessageID != "" && m.UID != 0 && int32(m.UID) >= 0 {
+				mids = append(mids, m.MessageID)
+			}
+		}
+		if len(mids) > 0 {
+			var copyErr error
+			gmailCopies, copyErr = a.messageStore.HasCopiesInOtherFoldersBatch(accountID, folderID, mids)
+			if copyErr != nil {
+				log.Warn().Err(copyErr).Msg("Failed to batch check for copies in other folders")
+			}
+		}
+	}
+
 	var uids []goImap.UID
 	for _, m := range messages {
 		// Skip messages with temp UIDs (negative values from local move operations)
@@ -1357,15 +1386,9 @@ func (a *App) deleteMessagesFromIMAP(messages []*message.Message, folderID strin
 		// For Gmail: skip IMAP delete if the same RFC 822 Message-ID exists in
 		// other local folders. On Gmail there's only ONE underlying message — an
 		// IMAP EXPUNGE here would destroy it across ALL labels (Inbox, etc.).
-		if isGmail && m.MessageID != "" {
-			hasCopies, copyErr := a.messageStore.HasCopiesInOtherFolders(m.MessageID, folderID, accountID)
-			if copyErr != nil {
-				log.Warn().Err(copyErr).Str("messageID", m.MessageID).Msg("Failed to check for copies in other folders")
-			}
-			if hasCopies {
-				log.Debug().Str("messageID", m.MessageID).Msg("Gmail: skipping IMAP delete — message exists in other folders")
-				continue
-			}
+		if isGmail && m.MessageID != "" && gmailCopies[m.MessageID] {
+			log.Debug().Str("messageID", m.MessageID).Msg("Gmail: skipping IMAP delete — message exists in other folders")
+			continue
 		}
 
 		uids = append(uids, goImap.UID(m.UID))

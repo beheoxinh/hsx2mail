@@ -33,12 +33,15 @@ type BaseClient struct {
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	closed        bool
+	closedCh      chan struct{}
+	closeOnce     sync.Once
 }
 
 // NewBaseClient creates a new BaseClient.
 func NewBaseClient() *BaseClient {
 	return &BaseClient{
 		pendingReplys: make(map[string]chan Message),
+		closedCh:      make(chan struct{}),
 	}
 }
 
@@ -73,6 +76,10 @@ func (c *BaseClient) SendAndWait(ctx context.Context, msg Message) (*Message, er
 		c.mu.Unlock()
 		return nil, fmt.Errorf("client is closed")
 	}
+	if c.closedCh == nil {
+		c.closedCh = make(chan struct{})
+	}
+	closedCh := c.closedCh
 	c.pendingReplys[msg.ID] = replyChan
 	c.mu.Unlock()
 
@@ -92,6 +99,8 @@ func (c *BaseClient) SendAndWait(ctx context.Context, msg Message) (*Message, er
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-closedCh:
+		return nil, fmt.Errorf("client is closed")
 	case reply := <-replyChan:
 		return &reply, nil
 	}
@@ -105,14 +114,21 @@ func (c *BaseClient) Close() error {
 		return nil
 	}
 	c.closed = true
+	if c.closedCh == nil {
+		c.closedCh = make(chan struct{})
+	}
+	c.closeOnce.Do(func() { close(c.closedCh) })
+	cancel := c.cancel
+	conn := c.conn
+	clear(c.pendingReplys)
 	c.mu.Unlock()
 
-	if c.cancel != nil {
-		c.cancel()
+	if cancel != nil {
+		cancel()
 	}
 
-	if c.conn != nil {
-		c.conn.Close()
+	if conn != nil {
+		_ = conn.Close()
 	}
 
 	c.wg.Wait()
@@ -122,8 +138,10 @@ func (c *BaseClient) Close() error {
 // SetConnection sets the network connection.
 // Called by platform-specific implementations after establishing the connection.
 func (c *BaseClient) SetConnection(conn net.Conn) {
+	c.mu.Lock()
 	c.conn = conn
 	c.encoder = json.NewEncoder(conn)
+	c.mu.Unlock()
 }
 
 // Authenticate sends the authentication message and waits for a response.
@@ -190,23 +208,31 @@ func (c *BaseClient) Authenticate(ctx context.Context, token string) error {
 
 // StartReadLoop starts the message reading loop in a goroutine.
 func (c *BaseClient) StartReadLoop(ctx context.Context) {
-	c.ctx, c.cancel = context.WithCancel(ctx)
+	readCtx, cancel := context.WithCancel(ctx)
+	c.mu.Lock()
+	c.ctx = readCtx
+	c.cancel = cancel
+	conn := c.conn
+	c.mu.Unlock()
 
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		c.readLoop()
+		c.readLoop(readCtx, conn)
 	}()
 }
 
 // readLoop reads messages from the server until the connection is closed.
-func (c *BaseClient) readLoop() {
-	reader := bufio.NewReaderSize(c.conn, ReadBufferSize)
+func (c *BaseClient) readLoop(ctx context.Context, conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	reader := bufio.NewReaderSize(conn, ReadBufferSize)
 	decoder := json.NewDecoder(reader)
 
 	for {
 		select {
-		case <-c.ctx.Done():
+		case <-ctx.Done():
 			return
 		default:
 		}
@@ -218,7 +244,7 @@ func (c *BaseClient) readLoop() {
 				return
 			}
 			select {
-			case <-c.ctx.Done():
+			case <-ctx.Done():
 				return // Expected during shutdown
 			default:
 				slog.Debug("failed to read message", "error", err)

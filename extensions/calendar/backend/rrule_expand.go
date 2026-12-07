@@ -4,10 +4,15 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-ical"
 )
+
+const maxInstancesPerEvent = 2000
+
+var tzLocationCache sync.Map // map[string]*time.Location
 
 // ExpandInRange expands a stored Event into concrete EventInstances within
 // `[from, to]`. Non-recurring events return at most one instance; recurring
@@ -75,6 +80,9 @@ func ExpandInRange(ev Event, overrides []EventOverride, from, to time.Time) ([]E
 	}
 
 	occurrences := set.Between(from, to, true)
+	if len(occurrences) > maxInstancesPerEvent {
+		occurrences = occurrences[:maxInstancesPerEvent]
+	}
 
 	// Index overrides by their RECURRENCE-ID for O(1) lookup. Multiple
 	// overrides at the same instant shouldn't happen; if they do, the last
@@ -181,10 +189,14 @@ func resolveLocation(tzName string) *time.Location {
 	if tzName == "" {
 		return configuredTZ()
 	}
+	if cached, ok := tzLocationCache.Load(tzName); ok {
+		return cached.(*time.Location)
+	}
 	loc, err := time.LoadLocation(tzName)
 	if err != nil {
 		return configuredTZ()
 	}
+	tzLocationCache.Store(tzName, loc)
 	return loc
 }
 

@@ -2,8 +2,12 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/beheoxinh/hsx2mail/internal/account"
@@ -49,6 +53,11 @@ type syncStatusEmitter func(status draft.SyncStatus, imapUID uint32, syncError s
 // draftOps — shared draft logic used by both App and ComposerApp
 // ============================================================================
 
+type cachedDraftEnc struct {
+	fingerprint string
+	result      encryptResult
+}
+
 // draftOps contains shared draft operation logic used by both App and ComposerApp.
 // This prevents divergence between in-window and detached composer draft handling.
 type draftOps struct {
@@ -64,6 +73,9 @@ type draftOps struct {
 	pgpSigner      *pgp.Signer
 	pgpEncryptor   *pgp.Encryptor
 	pgpDecryptor   *pgp.Decryptor
+
+	encCacheMu sync.Mutex
+	encCache   map[string]cachedDraftEnc
 }
 
 // getSpecialFolder looks up a special folder for an account, checking manual
@@ -189,10 +201,68 @@ func (ops *draftOps) stageAttachments(attachments []smtp.Attachment) []smtp.Atta
 	return staged
 }
 
+// draftEncryptionFingerprint builds a deterministic SHA-256 digest of a draft's
+// encryption flags, bodies, and attachments for reusing unchanged encrypted autosaves.
+func draftEncryptionFingerprint(msg smtp.ComposeMessage) string {
+	h := sha256.New()
+	writeLenStr := func(s string) {
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], uint64(len(s)))
+		h.Write(b[:])
+		h.Write([]byte(s))
+	}
+	if msg.EncryptMessage {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	if msg.PGPEncryptMessage {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	writeLenStr(msg.HTMLBody)
+	writeLenStr(msg.TextBody)
+	for _, att := range msg.Attachments {
+		writeLenStr(att.Filename)
+		writeLenStr(att.ContentType)
+		writeLenStr(att.ContentID)
+		writeLenStr(att.StagingID)
+		writeLenStr(att.ContentBase64)
+		if att.Inline {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], uint64(len(att.Content)))
+		h.Write(b[:])
+		h.Write(att.Content)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // encryptDraftBody encrypts the draft body to self if encryption is enabled.
 // Handles S/MIME and PGP (mutually exclusive). Falls back to unencrypted on failure.
+// When body + attachment fingerprint is unchanged since the last encrypted autosave
+// for this account/sender, reuses the prior ciphertext to avoid re-marshaling and
+// re-encrypting multi-megabyte attachments on every 30s tick.
 func (ops *draftOps) encryptDraftBody(accountID, fromEmail string, msg smtp.ComposeMessage) (*encryptResult, error) {
 	log := logging.WithComponent("draft")
+
+	cacheKey := ""
+	fingerprint := ""
+	if msg.EncryptMessage || msg.PGPEncryptMessage {
+		cacheKey = fmt.Sprintf("%s|%s|%t|%t", accountID, fromEmail, msg.EncryptMessage, msg.PGPEncryptMessage)
+		fingerprint = draftEncryptionFingerprint(msg)
+		ops.encCacheMu.Lock()
+		if cached, ok := ops.encCache[cacheKey]; ok && cached.fingerprint == fingerprint {
+			res := cached.result
+			ops.encCacheMu.Unlock()
+			return &res, nil
+		}
+		ops.encCacheMu.Unlock()
+	}
 
 	// Resolve ContentBase64 → Content for all attachments before processing
 	if len(msg.Attachments) > 0 {
@@ -244,6 +314,18 @@ func (ops *draftOps) encryptDraftBody(accountID, fromEmail string, msg smtp.Comp
 		result.pgpEncryptedBody = enc
 		result.bodyHTML = ""
 		result.bodyText = ""
+	}
+
+	if cacheKey != "" && (result.encrypted || result.pgpEncrypted) {
+		ops.encCacheMu.Lock()
+		if ops.encCache == nil {
+			ops.encCache = make(map[string]cachedDraftEnc)
+		}
+		if len(ops.encCache) >= 32 {
+			clear(ops.encCache)
+		}
+		ops.encCache[cacheKey] = cachedDraftEnc{fingerprint: fingerprint, result: *result}
+		ops.encCacheMu.Unlock()
 	}
 
 	// For non-encrypted drafts, store attachments separately. Bytes go to the
@@ -724,30 +806,43 @@ func (a *App) SaveDraft(accountID string, msg smtp.ComposeMessage, existingDraft
 		return nil, err
 	}
 
-	// Cancel any previous in-flight sync for this draft before starting a new one
+	// Cancel any previous in-flight sync for this draft and wait briefly before
+	// starting the next one so IMAP APPEND/DELETE stay ordered.
 	a.cancelDraftSync(localDraft.ID)
+	a.syncMu.Lock()
+	prevDone := a.draftSyncDone[localDraft.ID]
+	a.syncMu.Unlock()
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	draftID := localDraft.ID
+	draftCopy := *localDraft
 
 	// Sync to IMAP in background with cancellation support
 	ctx, cancel := context.WithCancel(a.ctx)
 	done := make(chan struct{})
 	a.syncMu.Lock()
-	a.draftSyncContexts[localDraft.ID] = cancel
-	a.draftSyncDone[localDraft.ID] = done
+	a.draftSyncContexts[draftID] = cancel
+	a.draftSyncDone[draftID] = done
 	a.syncMu.Unlock()
 
-	go func() {
+	go func(d draft.Draft) {
 		defer recoverPanic("app.draft", "sync draft to IMAP")
 		defer close(done)
 		defer func() {
 			a.syncMu.Lock()
-			if cur, exists := a.draftSyncDone[localDraft.ID]; exists && cur == done {
-				delete(a.draftSyncContexts, localDraft.ID)
-				delete(a.draftSyncDone, localDraft.ID)
+			if cur, exists := a.draftSyncDone[draftID]; exists && cur == done {
+				delete(a.draftSyncContexts, draftID)
+				delete(a.draftSyncDone, draftID)
 			}
 			a.syncMu.Unlock()
 		}()
-		a.syncDraftToIMAP(ctx, localDraft, msg)
-	}()
+		a.syncDraftToIMAP(ctx, &d, msg)
+	}(draftCopy)
 
 	log.Info().Str("draftID", localDraft.ID).Bool("encrypted", enc.encrypted).Msg("Draft saved locally, syncing to IMAP")
 	return &DraftResult{Draft: localDraft}, nil

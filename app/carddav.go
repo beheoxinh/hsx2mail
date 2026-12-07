@@ -523,9 +523,11 @@ func (a *App) StartContactsOnlyOAuthFlow(provider string) error {
 		}
 
 		// Store tokens temporarily for source creation
+		a.oauthMu.Lock()
 		a.pendingContactSourceOAuthTokens = tokens
 		a.pendingContactSourceOAuthEmail = email
 		a.pendingContactSourceOAuthProvider = provider
+		a.oauthMu.Unlock()
 
 		log.Info().
 			Str("provider", provider).
@@ -548,12 +550,14 @@ func (a *App) CompleteContactSourceOAuthSetup(name string, syncInterval int) (*c
 	log := logging.WithComponent("app.contacts-oauth")
 
 	// Check that we have pending tokens
-	if a.pendingContactSourceOAuthTokens == nil {
-		return nil, fmt.Errorf("no pending OAuth tokens - please complete the sign-in process first")
-	}
-
+	a.oauthMu.Lock()
+	pendingTokens := a.pendingContactSourceOAuthTokens
 	provider := a.pendingContactSourceOAuthProvider
 	email := a.pendingContactSourceOAuthEmail
+	a.oauthMu.Unlock()
+	if pendingTokens == nil {
+		return nil, fmt.Errorf("no pending OAuth tokens - please complete the sign-in process first")
+	}
 
 	log.Info().
 		Str("provider", provider).
@@ -596,13 +600,13 @@ func (a *App) CompleteContactSourceOAuthSetup(name string, syncInterval int) (*c
 	}
 
 	// Calculate token expiry
-	expiresAt := time.Now().Add(time.Duration(a.pendingContactSourceOAuthTokens.ExpiresIn) * time.Second)
+	expiresAt := time.Now().Add(time.Duration(pendingTokens.ExpiresIn) * time.Second)
 
 	// Save OAuth tokens for the source
 	tokens := &credentials.OAuthTokens{
 		Provider:     provider,
-		AccessToken:  a.pendingContactSourceOAuthTokens.AccessToken,
-		RefreshToken: a.pendingContactSourceOAuthTokens.RefreshToken,
+		AccessToken:  pendingTokens.AccessToken,
+		RefreshToken: pendingTokens.RefreshToken,
 		ExpiresAt:    expiresAt,
 		Scopes:       providerConfig.Scopes,
 	}
@@ -614,9 +618,11 @@ func (a *App) CompleteContactSourceOAuthSetup(name string, syncInterval int) (*c
 	}
 
 	// Clear pending tokens
+	a.oauthMu.Lock()
 	a.pendingContactSourceOAuthTokens = nil
 	a.pendingContactSourceOAuthEmail = ""
 	a.pendingContactSourceOAuthProvider = ""
+	a.oauthMu.Unlock()
 
 	// Trigger initial sync
 	go a.carddavSyncer.SyncSource(source.ID)
@@ -638,9 +644,11 @@ func (a *App) CancelContactSourceOAuthFlow() {
 	a.oauth2Manager.CancelAuthFlow()
 
 	// Clear any pending tokens
+	a.oauthMu.Lock()
 	a.pendingContactSourceOAuthTokens = nil
 	a.pendingContactSourceOAuthEmail = ""
 	a.pendingContactSourceOAuthProvider = ""
+	a.oauthMu.Unlock()
 
 	wailsRuntime.EventsEmit(a.ctx, "contact-source-oauth:cancelled", nil)
 }

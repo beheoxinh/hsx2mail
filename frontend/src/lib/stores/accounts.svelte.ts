@@ -52,6 +52,39 @@ class AccountStore {
   // Sync errors keyed by accountId (shows "Sync error. Try again..." message)
   syncErrors = $state<Record<string, { folderId: string; error: string }>>({})
   private eventsInitialized = false
+  private eventUnsubs: (() => void)[] = []
+  private pendingProgress: Record<string, Record<string, SyncProgress>> = {}
+  private progressFlushTimer: ReturnType<typeof setTimeout> | null = null
+
+  private trackUnsub(unsub: unknown): void {
+    if (typeof unsub === 'function') {
+      this.eventUnsubs.push(unsub as () => void)
+    }
+  }
+
+  private flushSyncProgress(): void {
+    this.progressFlushTimer = null
+    let changed = false
+    for (const [accountId, folders] of Object.entries(this.pendingProgress)) {
+      if (!this.syncProgress[accountId]) {
+        this.syncProgress[accountId] = {}
+      }
+      for (const [folderId, prog] of Object.entries(folders)) {
+        if (folderId && this.syncProgress[accountId]['']) {
+          delete this.syncProgress[accountId]['']
+        }
+        const prev = this.syncProgress[accountId][folderId]
+        if (!prev || prev.percentage !== prog.percentage || prev.phase !== prog.phase || prev.fetched !== prog.fetched || prev.total !== prog.total) {
+          this.syncProgress[accountId][folderId] = prog
+          changed = true
+        }
+      }
+    }
+    this.pendingProgress = {}
+    if (changed) {
+      this.syncProgress = { ...this.syncProgress }
+    }
+  }
 
   /**
    * Initialize event listeners (called once)
@@ -61,52 +94,68 @@ class AccountStore {
     this.eventsInitialized = true
 
     // Listen for folder count changes (e.g., when messages are marked as read)
-    EventsOn('folders:countsChanged', (folderCounts: Record<string, number>) => {
+    this.trackUnsub(EventsOn('folders:countsChanged', (folderCounts: Record<string, number>) => {
       // Update folder counts locally instead of reloading from DB
+      let anyChanged = false
       for (const acc of this.accounts) {
-        this.updateFolderCountsInTree(acc.folders, folderCounts)
+        if (this.updateFolderCountsInTree(acc.folders, folderCounts)) {
+          anyChanged = true
+        }
       }
-      // Trigger reactivity by reassigning the array reference
-      this.accounts = [...this.accounts]
-    })
+      // Trigger reactivity only if at least one count actually changed
+      if (anyChanged) {
+        this.accounts = [...this.accounts]
+      }
+    }))
 
     // Listen for sync progress updates
-    EventsOn('sync:progress', (data: { accountId: string; folderId: string; fetched: number; total: number; phase: string }) => {
+    this.trackUnsub(EventsOn('sync:progress', (data: { accountId: string; folderId: string; fetched: number; total: number; phase: string }) => {
       // Cap percentage at 100% as a safety net
       const percentage = data.total > 0 ? Math.min(100, Math.round((data.fetched / data.total) * 100)) : 0
+      const phase = data.phase as 'folders' | 'messages' | 'headers' | 'bodies'
 
-      // Initialize account's progress map if needed
-      if (!this.syncProgress[data.accountId]) {
-        this.syncProgress[data.accountId] = {}
-      }
-
-      // When we start syncing an actual folder, clear the "folders" phase entry
-      // (folders phase uses empty folderId)
-      if (data.folderId && this.syncProgress[data.accountId]['']) {
-        delete this.syncProgress[data.accountId]['']
-      }
-
-      // Store progress keyed by folderId within the account
-      this.syncProgress[data.accountId][data.folderId] = {
+      const existing = this.pendingProgress[data.accountId]?.[data.folderId] ?? this.syncProgress[data.accountId]?.[data.folderId]
+      const next: SyncProgress = {
         folderId: data.folderId,
         fetched: data.fetched,
         total: data.total,
-        phase: data.phase as 'folders' | 'messages' | 'headers' | 'bodies',
+        phase,
         percentage,
       }
-      // Trigger reactivity
-      this.syncProgress = { ...this.syncProgress }
 
-      // Also set syncing flag on the account so progress bar shows
+      if (!this.pendingProgress[data.accountId]) {
+        this.pendingProgress[data.accountId] = {}
+      }
+      this.pendingProgress[data.accountId][data.folderId] = next
+
+      // Set syncing flag immediately once when transitioning from idle
       const acc = this.accounts.find((a) => a.account.id === data.accountId)
       if (acc && !acc.syncing) {
         acc.syncing = true
         this.accounts = [...this.accounts]
       }
-    })
+
+      // Flush terminal/phase transitions immediately, coalesce rapid intermediate ticks
+      if (!existing || existing.phase !== phase || percentage >= 100) {
+        if (this.progressFlushTimer) {
+          clearTimeout(this.progressFlushTimer)
+        }
+        this.flushSyncProgress()
+      } else if (!this.progressFlushTimer) {
+        this.progressFlushTimer = setTimeout(() => this.flushSyncProgress(), 150)
+      }
+    }))
 
     // Listen for folder sync complete (clear progress for that specific folder)
-    EventsOn('folder:synced', (data: { accountId: string; folderId: string }) => {
+    this.trackUnsub(EventsOn('folder:synced', (data: { accountId: string; folderId: string }) => {
+      if (this.pendingProgress[data.accountId]) {
+        delete this.pendingProgress[data.accountId][data.folderId]
+        delete this.pendingProgress[data.accountId]['']
+        if (Object.keys(this.pendingProgress[data.accountId]).length === 0) {
+          delete this.pendingProgress[data.accountId]
+        }
+      }
+
       // Clear progress for this folder if it exists
       if (this.syncProgress[data.accountId]?.[data.folderId]) {
         delete this.syncProgress[data.accountId][data.folderId]
@@ -132,8 +181,9 @@ class AccountStore {
 
       // Always check if we should clear the syncing flag
       // This handles cases where sync completes so fast no progress was recorded
-      const hasRemainingProgress = this.syncProgress[data.accountId] &&
-        Object.keys(this.syncProgress[data.accountId]).length > 0
+      const hasRemainingProgress = (this.syncProgress[data.accountId] &&
+        Object.keys(this.syncProgress[data.accountId]).length > 0) ||
+        (this.pendingProgress[data.accountId] && Object.keys(this.pendingProgress[data.accountId]).length > 0)
 
       if (!hasRemainingProgress) {
         const acc = this.accounts.find((a) => a.account.id === data.accountId)
@@ -146,11 +196,18 @@ class AccountStore {
           this.accounts = [...this.accounts]
         }
       }
-    })
+    }))
 
     // Listen for sync errors
-    EventsOn('folder:syncError', (data: { accountId: string; folderId: string; error: string }) => {
+    this.trackUnsub(EventsOn('folder:syncError', (data: { accountId: string; folderId: string; error: string }) => {
       console.error('[AccountStore] Sync error:', data)
+
+      if (this.pendingProgress[data.accountId]) {
+        delete this.pendingProgress[data.accountId][data.folderId]
+        if (Object.keys(this.pendingProgress[data.accountId]).length === 0) {
+          delete this.pendingProgress[data.accountId]
+        }
+      }
 
       // Clear any progress for this account/folder
       if (this.syncProgress[data.accountId]?.[data.folderId]) {
@@ -174,7 +231,7 @@ class AccountStore {
         acc.syncing = false
         this.accounts = [...this.accounts]
       }
-    })
+    }))
 
     // Track online/offline status using browser API + backend connectivity events
     this.isOnline = navigator.onLine
@@ -188,13 +245,13 @@ class AccountStore {
     })
 
     // Backend connectivity detection (wake from sleep IMAP reachability check)
-    EventsOn('network:online', () => {
+    this.trackUnsub(EventsOn('network:online', () => {
       this.isOnline = true
-    })
+    }))
 
-    EventsOn('network:offline', () => {
+    this.trackUnsub(EventsOn('network:offline', () => {
       this.isOnline = false
-    })
+    }))
   }
 
   /**
@@ -215,15 +272,18 @@ class AccountStore {
   /**
    * Update folder unread counts in the tree based on the counts map
    */
-  private updateFolderCountsInTree(trees: folder.FolderTree[], counts: Record<string, number>): void {
+  private updateFolderCountsInTree(trees: folder.FolderTree[], counts: Record<string, number>): boolean {
+    let changed = false
     for (const tree of trees) {
-      if (tree.folder && counts[tree.folder.id] !== undefined) {
+      if (tree.folder && counts[tree.folder.id] !== undefined && tree.folder.unreadCount !== counts[tree.folder.id]) {
         tree.folder.unreadCount = counts[tree.folder.id]
+        changed = true
       }
-      if (tree.children) {
-        this.updateFolderCountsInTree(tree.children, counts)
+      if (tree.children && this.updateFolderCountsInTree(tree.children, counts)) {
+        changed = true
       }
     }
+    return changed
   }
 
   /**

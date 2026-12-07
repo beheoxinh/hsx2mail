@@ -1431,4 +1431,22 @@ var migrations = []Migration{
 			ALTER TABLE oauth_tokens ADD COLUMN tenant TEXT NOT NULL DEFAULT '';
 		`,
 	},
+	{
+		Version: 46,
+		SQL: `
+			-- Drop redundant/superseded pre-v42 indexes on messages (keeping all 8 v42
+			-- indexes intact for TestMigrationV42_IndexesExist and query plans).
+			DROP INDEX IF EXISTS idx_messages_account;
+			DROP INDEX IF EXISTS idx_messages_folder;
+			DROP INDEX IF EXISTS idx_messages_date;
+			DROP INDEX IF EXISTS idx_messages_thread;
+			DROP INDEX IF EXISTS idx_messages_message_id;
+			DROP INDEX IF EXISTS idx_messages_in_reply_to;
+			DROP INDEX IF EXISTS idx_messages_body_fetched;
+
+			-- Accelerate unified inbox / special-folder lookups by folder_type.
+			CREATE INDEX IF NOT EXISTS idx_folders_type_account
+				ON folders(folder_type, account_id);
+		`,
+	},
 }

@@ -244,6 +244,9 @@ func (a *App) OpenComposerWindow(accountID, mode, messageID, draftID, mailtoURL 
 		return nil // Can't start process - skip
 	}
 
+	// Reap the child process when it exits so closed composer windows do not remain zombies.
+	go func() { _ = cmd.Wait() }()
+
 	// Write token to stdin and close immediately
 	go func() {
 		defer recoverPanic("app.ipc", "write IPC token")

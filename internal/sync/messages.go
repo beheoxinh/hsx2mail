@@ -55,10 +55,18 @@ func (e *Engine) SyncMessages(ctx context.Context, accountID, folderID string, s
 	if err != nil {
 		return fmt.Errorf("failed to get connection: %w", err)
 	}
-	// Use closure so defer releases the current conn (which may be reassigned during
-	// connection recovery in the header batch loop). A bare defer Release(conn) would
-	// capture the original pointer and leak the replacement connection.
-	defer func() { e.pool.Release(conn) }()
+	// Use closure so defer releases (or discards on cancellation) the current conn,
+	// which may be reassigned during connection recovery or nil if recovery failed.
+	defer func() {
+		if conn == nil {
+			return
+		}
+		if ctx.Err() != nil {
+			e.pool.Discard(conn)
+		} else {
+			e.pool.Release(conn)
+		}
+	}()
 
 	// Server-authoritative unseen count. Issue STATUS on this connection BEFORE
 	// selecting the mailbox — STATUS on the currently-selected mailbox is
@@ -114,8 +122,12 @@ func (e *Engine) SyncMessages(ctx context.Context, accountID, folderID string, s
 			Int("syncPeriodDays", syncPeriodDays).
 			Msg("Using date-based sync filter")
 
-		// Delete local messages older than sync period
-		deleted, err := e.messageStore.DeleteOlderThanInFolder(accountID, folderID, sinceDate)
+		// IMAP SINCE compares calendar dates (ignoring time-of-day) against
+		// INTERNALDATE, whereas DeleteOlderThanInFolder compares against the Date
+		// header. Leave a 1-day calendar buffer on local pruning so boundary-day
+		// or timezone-skewed messages are not deleted and re-fetched every cycle.
+		pruneCutoff := sinceDate.UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour)
+		deleted, err := e.messageStore.DeleteOlderThanInFolder(accountID, folderID, pruneCutoff)
 		if err != nil {
 			e.log.Warn().Err(err).Msg("Failed to delete old messages")
 		} else if deleted > 0 {
@@ -232,12 +244,17 @@ func (e *Engine) SyncMessages(ctx context.Context, accountID, folderID string, s
 		}
 	}
 
-	for _, uid := range deletedUIDs {
-		if hiddenByLabel[uid] {
-			continue
+	if len(deletedUIDs) > 0 {
+		uidsToDelete := make([]uint32, 0, len(deletedUIDs))
+		for _, uid := range deletedUIDs {
+			if !hiddenByLabel[uid] {
+				uidsToDelete = append(uidsToDelete, uid)
+			}
 		}
-		if err := e.messageStore.DeleteByUID(folderID, uid); err != nil {
-			e.log.Warn().Err(err).Uint32("uid", uid).Msg("Failed to delete message")
+		if len(uidsToDelete) > 0 {
+			if err := e.messageStore.DeleteByUIDs(folderID, uidsToDelete); err != nil {
+				e.log.Warn().Err(err).Int("count", len(uidsToDelete)).Msg("Failed to batch delete vanished messages")
+			}
 		}
 	}
 
@@ -332,10 +349,9 @@ func (e *Engine) SyncMessages(ctx context.Context, accountID, folderID string, s
 						return fmt.Errorf("failed to get new connection during header sync: %w", err)
 					}
 
-					// Re-select mailbox on new connection
+					// Re-select mailbox on new connection (defer handles Release/Discard)
 					_, err = conn.Client().SelectMailbox(ctx, f.Path)
 					if err != nil {
-						e.pool.Release(conn)
 						return fmt.Errorf("failed to select mailbox on new connection: %w", err)
 					}
 
@@ -818,11 +834,10 @@ func (e *Engine) fetchMessageHeaders(ctx context.Context, client *imapclient.Cli
 		// Parse envelope using shared helper
 		applyEnvelopeToMessage(m, envelope)
 
-		// Extract References and read receipt header from header bytes
+		// Extract References and read receipt header in a single pass
 		var references []string
 		if len(headerBytes) > 0 {
-			references = e.extractReferences(headerBytes)
-			m.ReadReceiptTo = e.extractDispositionNotificationTo(headerBytes)
+			references, m.ReadReceiptTo = e.extractHeaderFields(headerBytes)
 		}
 
 		// Store references as JSON array
@@ -855,6 +870,9 @@ func (e *Engine) fetchMessageHeaders(ctx context.Context, client *imapclient.Cli
 	}
 
 	if err := fetchCmd.Close(); err != nil {
+		if ctx.Err() == nil && imapPkg.IsConnectionError(err) && fetchedCount == 0 {
+			return err
+		}
 		e.log.Warn().Err(err).
 			Int("fetched", fetchedCount).
 			Int("requested", len(uids)).
@@ -889,24 +907,14 @@ func (e *Engine) fetchMessageHeaders(ctx context.Context, client *imapclient.Cli
 		Int("requested", len(uids)).
 		Msg("Header fetch complete")
 
-	// Compute thread IDs after saving and reconcile related messages.
-	// One batched lookup for every reference in the batch replaces the
-	// per-message FindThreadID, which issued one query per reference.
+	// Compute thread IDs after saving and reconcile related messages in a single transaction.
 	threadIDs := e.computeThreadIDsBatch(accountID, savedMessages)
-	for _, m := range savedMessages {
-		threadID := threadIDs[m.ID]
-		if threadID != "" && threadID != m.ThreadID {
-			m.ThreadID = threadID
-			if err := e.messageStore.UpdateThreadID(m.ID, threadID); err != nil {
-				e.log.Warn().Err(err).Str("messageId", m.ID).Msg("Failed to update thread ID")
-			}
-		}
+	if err := e.messageStore.UpdateThreadsAndReconcileBatch(accountID, savedMessages, threadIDs); err != nil {
+		e.log.Warn().Err(err).Int("count", len(savedMessages)).Msg("Failed to batch update/reconcile threads")
+	}
 
-		// Reconcile threads: link this message with related messages
-		// This handles cases where replies were synced before the original message
-		if err := e.messageStore.ReconcileThreadsForNewMessage(accountID, m.ID, m.MessageID, m.ThreadID, m.InReplyTo); err != nil {
-			e.log.Warn().Err(err).Str("messageId", m.ID).Msg("Failed to reconcile threads")
-		}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	return nil

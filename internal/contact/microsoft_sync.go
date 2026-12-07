@@ -72,8 +72,8 @@ func (s *MicrosoftContactsSyncer) SyncContactsDelta(accessToken, deltaLink strin
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			// Read the error response body for error handling
-			bodyBytes, _ := io.ReadAll(resp.Body)
+			// Read the error response body (bounded) for error handling
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 			resp.Body.Close()
 			s.log.Error().
 				Int("status", resp.StatusCode).

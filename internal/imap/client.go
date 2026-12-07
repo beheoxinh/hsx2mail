@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -88,6 +89,8 @@ func DefaultConfig() ClientConfig {
 
 // Client wraps the go-imap client with additional functionality
 type Client struct {
+	mu     sync.Mutex
+	closed bool
 	config ClientConfig
 	client *imapclient.Client
 	caps   imap.CapSet
@@ -122,6 +125,7 @@ func (c *Client) Connect() error {
 		Timeout: c.config.ConnectTimeout,
 	}
 
+	var ic *imapclient.Client
 	switch c.config.Security {
 	case SecurityTLS:
 		// Connect with TLS directly (port 993)
@@ -142,7 +146,7 @@ func (c *Client) Connect() error {
 			writeTimeout: c.config.WriteTimeout,
 		}
 
-		c.client = imapclient.New(wrappedConn, options)
+		ic = imapclient.New(wrappedConn, options)
 
 	case SecurityStartTLS:
 		// Connect plain first, wrap with deadline, then upgrade to TLS (port 143)
@@ -163,8 +167,9 @@ func (c *Client) Connect() error {
 			options.TLSConfig = c.config.TLSConfig
 		}
 
-		c.client, err = imapclient.NewStartTLS(wrappedConn, options)
+		ic, err = imapclient.NewStartTLS(wrappedConn, options)
 		if err != nil {
+			_ = rawConn.Close()
 			return fmt.Errorf("failed to connect with STARTTLS: %w", err)
 		}
 
@@ -182,17 +187,28 @@ func (c *Client) Connect() error {
 			writeTimeout: c.config.WriteTimeout,
 		}
 
-		c.client = imapclient.New(wrappedConn, options)
+		ic = imapclient.New(wrappedConn, options)
 	}
 
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		if ic != nil {
+			_ = ic.Close()
+		}
+		return ErrConnectionClosed
+	}
+	c.client = ic
+	c.mu.Unlock()
+
 	// Wait for server greeting
-	if err := c.client.WaitGreeting(); err != nil {
-		c.client.Close()
+	if err := ic.WaitGreeting(); err != nil {
+		_ = c.ForceClose()
 		return fmt.Errorf("failed to receive greeting: %w", err)
 	}
 
 	// Store capabilities
-	c.caps = c.client.Caps()
+	c.caps = ic.Caps()
 
 	c.log.Debug().
 		Strs("caps", capsToStrings(c.caps)).
@@ -302,8 +318,15 @@ func (c *Client) loginOAuth2() error {
 // and with it a Pool slot and, on the IDLE path, IdleManager.Stop() —
 // forever. On timeout we fall through to the same hard socket close that
 // ForceClose performs, which also releases the pending logout waiter.
+// Close closes the IMAP connection gracefully with a bounded logout wait.
 func (c *Client) Close() error {
-	if c.client == nil {
+	c.mu.Lock()
+	c.closed = true
+	ic := c.client
+	c.client = nil
+	c.mu.Unlock()
+
+	if ic == nil {
 		return nil
 	}
 
@@ -311,7 +334,7 @@ func (c *Client) Close() error {
 
 	// Try to logout gracefully, but never wait on the server indefinitely.
 	logout := make(chan error, 1)
-	go func() { logout <- c.client.Logout().Wait() }()
+	go func() { logout <- ic.Logout().Wait() }()
 
 	select {
 	case err := <-logout:
@@ -322,7 +345,7 @@ func (c *Client) Close() error {
 		c.log.Warn().Dur("timeout", closeTimeout).Msg("Logout timed out, force-closing socket")
 	}
 
-	return c.client.Close()
+	return ic.Close()
 }
 
 // ForceClose closes the IMAP connection without waiting for a server response.
@@ -331,7 +354,13 @@ func (c *Client) Close() error {
 // dead (e.g., after network changes) to avoid blocking on unresponsive
 // TCP sockets while still being a good citizen to the IMAP server.
 func (c *Client) ForceClose() error {
-	if c.client == nil {
+	c.mu.Lock()
+	c.closed = true
+	ic := c.client
+	c.client = nil
+	c.mu.Unlock()
+
+	if ic == nil {
 		return nil
 	}
 
@@ -341,9 +370,9 @@ func (c *Client) ForceClose() error {
 	// On live connections the server receives it and frees the slot.
 	// On dead connections the write may fail silently — either way
 	// we close the socket below.
-	c.client.Logout()
+	ic.Logout()
 
-	return c.client.Close()
+	return ic.Close()
 }
 
 // Caps returns the server capabilities
@@ -736,6 +765,8 @@ func (c *Client) GetMailboxStatus(ctx context.Context, name string) (*Mailbox, e
 // RawClient returns the underlying imapclient.Client
 // Use with caution - mainly for advanced operations
 func (c *Client) RawClient() *imapclient.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.client
 }
 

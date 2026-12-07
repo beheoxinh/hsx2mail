@@ -86,8 +86,10 @@ func (a *App) StartOAuthFlow(provider string) error {
 		}
 
 		// Store tokens temporarily for account creation
+		a.oauthMu.Lock()
 		a.pendingOAuthTokens = tokens
 		a.pendingOAuthEmail = email
+		a.oauthMu.Unlock()
 
 		log.Info().
 			Str("provider", provider).
@@ -134,8 +136,10 @@ func (a *App) StartMicrosoftOAuthFlow(tenant, loginHint string) error {
 		return fmt.Errorf("failed to start Microsoft OAuth flow: %w", err)
 	}
 
+	a.oauthMu.Lock()
 	a.pendingOAuthTenant = normTenant
 	a.pendingOAuthLoginHint = loginHint
+	a.oauthMu.Unlock()
 
 	wailsRuntime.EventsEmit(a.ctx, "oauth:started", map[string]interface{}{
 		"provider": provider,
@@ -152,7 +156,9 @@ func (a *App) StartMicrosoftOAuthFlow(tenant, loginHint string) error {
 		tokens, email, err := a.oauth2Manager.WaitForCallback(a.ctx)
 		if err != nil {
 			log.Error().Err(err).Str("provider", provider).Msg("OAuth callback failed")
+			a.oauthMu.Lock()
 			a.pendingOAuthTenant = ""
+			a.oauthMu.Unlock()
 			wailsRuntime.EventsEmit(a.ctx, "oauth:error", map[string]interface{}{
 				"provider": provider,
 				"error":    err.Error(),
@@ -160,8 +166,10 @@ func (a *App) StartMicrosoftOAuthFlow(tenant, loginHint string) error {
 			return
 		}
 
+		a.oauthMu.Lock()
 		a.pendingOAuthTokens = tokens
 		a.pendingOAuthEmail = email
+		a.oauthMu.Unlock()
 
 		log.Info().
 			Str("provider", provider).
@@ -220,14 +228,19 @@ func (a *App) CompleteOAuthAccountSetup(provider, email, accountName, displayNam
 		Msg("Completing OAuth account setup")
 
 	// Check that we have pending tokens from the OAuth flow
-	if a.pendingOAuthTokens == nil {
+	a.oauthMu.Lock()
+	pendingTokens := a.pendingOAuthTokens
+	pendingEmail := a.pendingOAuthEmail
+	pendingTenant := a.pendingOAuthTenant
+	a.oauthMu.Unlock()
+	if pendingTokens == nil {
 		return nil, fmt.Errorf("no pending OAuth tokens - please complete the sign-in process first")
 	}
 
 	// Verify the email matches
-	if a.pendingOAuthEmail != "" && a.pendingOAuthEmail != email {
+	if pendingEmail != "" && pendingEmail != email {
 		log.Warn().
-			Str("expected", a.pendingOAuthEmail).
+			Str("expected", pendingEmail).
 			Str("provided", email).
 			Msg("OAuth email mismatch, using provided email")
 	}
@@ -287,16 +300,16 @@ func (a *App) CompleteOAuthAccountSetup(provider, email, accountName, displayNam
 	}
 
 	// Calculate token expiry
-	expiresAt := time.Now().Add(time.Duration(a.pendingOAuthTokens.ExpiresIn) * time.Second)
+	expiresAt := time.Now().Add(time.Duration(pendingTokens.ExpiresIn) * time.Second)
 
 	// Save OAuth tokens
 	tokens := &credentials.OAuthTokens{
 		Provider:     provider,
-		AccessToken:  a.pendingOAuthTokens.AccessToken,
-		RefreshToken: a.pendingOAuthTokens.RefreshToken,
+		AccessToken:  pendingTokens.AccessToken,
+		RefreshToken: pendingTokens.RefreshToken,
 		ExpiresAt:    expiresAt,
 		Scopes:       providerConfig.Scopes,
-		Tenant:       a.pendingOAuthTenant,
+		Tenant:       pendingTenant,
 	}
 
 	log.Debug().
@@ -320,13 +333,15 @@ func (a *App) CompleteOAuthAccountSetup(provider, email, accountName, displayNam
 	log.Debug().Str("accountID", acc.ID).Msg("OAuth tokens saved successfully")
 
 	// Capture the stable account identity (oid+tid) for incremental-consent validation.
-	a.persistOAuthStableID(acc.ID, a.pendingOAuthTokens)
+	a.persistOAuthStableID(acc.ID, pendingTokens)
 
 	// Clear pending tokens
+	a.oauthMu.Lock()
 	a.pendingOAuthTokens = nil
 	a.pendingOAuthTenant = ""
 	a.pendingOAuthLoginHint = ""
 	a.pendingOAuthEmail = ""
+	a.oauthMu.Unlock()
 
 	log.Info().
 		Str("accountID", acc.ID).
@@ -365,13 +380,17 @@ func (a *App) StartCustomOAuthFlow(authURL, tokenURL, userinfoURL string, scopes
 		ClientID:         clientID,
 		ClientSecret:     clientSecret,
 	}
+	a.oauthMu.Lock()
 	a.pendingCustomProvider = provider
+	a.oauthMu.Unlock()
 
 	log.Info().Str("provider", customOAuthProviderName).Msg("Starting custom OAuth flow")
 
 	authRedirectURL, err := a.oauth2Manager.StartAuthFlowWithProvider(a.ctx, provider)
 	if err != nil {
+		a.oauthMu.Lock()
 		a.pendingCustomProvider = nil
+		a.oauthMu.Unlock()
 		wailsRuntime.EventsEmit(a.ctx, "oauth:error", map[string]interface{}{
 			"provider": customOAuthProviderName,
 			"error":    err.Error(),
@@ -406,8 +425,10 @@ func (a *App) StartCustomOAuthFlow(authURL, tokenURL, userinfoURL string, scopes
 			return
 		}
 
+		a.oauthMu.Lock()
 		a.pendingOAuthTokens = tokens
 		a.pendingOAuthEmail = email
+		a.oauthMu.Unlock()
 
 		log.Info().
 			Str("provider", customOAuthProviderName).
@@ -457,13 +478,16 @@ func (a *App) DiscoverOAuthProvider(issuerURL string) (*OIDCDiscoveryResult, err
 func (a *App) CompleteCustomOAuthAccountSetup(config account.AccountConfig) (*account.Account, error) {
 	log := logging.WithComponent("app.oauth")
 
-	if a.pendingOAuthTokens == nil {
+	a.oauthMu.Lock()
+	pendingTokens := a.pendingOAuthTokens
+	provider := a.pendingCustomProvider
+	a.oauthMu.Unlock()
+	if pendingTokens == nil {
 		return nil, fmt.Errorf("no pending OAuth tokens - please complete the sign-in process first")
 	}
-	if a.pendingCustomProvider == nil {
+	if provider == nil {
 		return nil, fmt.Errorf("no pending custom OAuth provider - please restart the sign-in process")
 	}
-	provider := a.pendingCustomProvider
 
 	config.AuthType = account.AuthOAuth2
 
@@ -473,11 +497,11 @@ func (a *App) CompleteCustomOAuthAccountSetup(config account.AccountConfig) (*ac
 		return nil, fmt.Errorf("failed to create account: %w", err)
 	}
 
-	expiresAt := time.Now().Add(time.Duration(a.pendingOAuthTokens.ExpiresIn) * time.Second)
+	expiresAt := time.Now().Add(time.Duration(pendingTokens.ExpiresIn) * time.Second)
 	tokens := &credentials.OAuthTokens{
 		Provider:     customOAuthProviderName,
-		AccessToken:  a.pendingOAuthTokens.AccessToken,
-		RefreshToken: a.pendingOAuthTokens.RefreshToken,
+		AccessToken:  pendingTokens.AccessToken,
+		RefreshToken: pendingTokens.RefreshToken,
 		ExpiresAt:    expiresAt,
 		Scopes:       provider.Scopes,
 	}
@@ -509,13 +533,15 @@ func (a *App) CompleteCustomOAuthAccountSetup(config account.AccountConfig) (*ac
 	}
 
 	// Capture the stable account identity (oid+tid) for incremental-consent validation.
-	a.persistOAuthStableID(acc.ID, a.pendingOAuthTokens)
+	a.persistOAuthStableID(acc.ID, pendingTokens)
 
+	a.oauthMu.Lock()
 	a.pendingOAuthTokens = nil
 	a.pendingOAuthTenant = ""
 	a.pendingOAuthLoginHint = ""
 	a.pendingOAuthEmail = ""
 	a.pendingCustomProvider = nil
+	a.oauthMu.Unlock()
 
 	a.updateDBConnectionPool()
 
@@ -532,7 +558,11 @@ func (a *App) CompleteCustomOAuthAccountSetup(config account.AccountConfig) (*ac
 func (a *App) SavePendingOAuthTokens(accountID string) error {
 	log := logging.WithComponent("app.oauth")
 
-	if a.pendingOAuthTokens == nil {
+	a.oauthMu.Lock()
+	pendingTokens := a.pendingOAuthTokens
+	pendingTenant := a.pendingOAuthTenant
+	a.oauthMu.Unlock()
+	if pendingTokens == nil {
 		return fmt.Errorf("no pending OAuth tokens to save")
 	}
 
@@ -562,15 +592,15 @@ func (a *App) SavePendingOAuthTokens(accountID string) error {
 	}
 
 	// Calculate expiry time
-	expiresAt := time.Now().Add(time.Duration(a.pendingOAuthTokens.ExpiresIn) * time.Second)
+	expiresAt := time.Now().Add(time.Duration(pendingTokens.ExpiresIn) * time.Second)
 
 	tokens := &credentials.OAuthTokens{
 		Provider:     provider,
-		AccessToken:  a.pendingOAuthTokens.AccessToken,
-		RefreshToken: a.pendingOAuthTokens.RefreshToken,
+		AccessToken:  pendingTokens.AccessToken,
+		RefreshToken: pendingTokens.RefreshToken,
 		ExpiresAt:    expiresAt,
 		Scopes:       scopes,
-		Tenant:       a.pendingOAuthTenant,
+		Tenant:       pendingTenant,
 	}
 
 	if err := a.credStore.SetOAuthTokens(accountID, tokens); err != nil {
@@ -579,7 +609,7 @@ func (a *App) SavePendingOAuthTokens(accountID string) error {
 
 	// Re-capture the stable account identity (oid+tid) so accounts added before
 	// this existed self-heal on re-authorize (#337/#328).
-	a.persistOAuthStableID(accountID, a.pendingOAuthTokens)
+	a.persistOAuthStableID(accountID, pendingTokens)
 
 	// Propagate new tokens to any shared mailboxes linked to this account
 	sharedMailboxes, _ := a.accountStore.ListBySharedMailboxParent(accountID)
@@ -596,10 +626,12 @@ func (a *App) SavePendingOAuthTokens(accountID string) error {
 		Msg("Pending OAuth tokens saved to account")
 
 	// Clear pending tokens
+	a.oauthMu.Lock()
 	a.pendingOAuthTokens = nil
 	a.pendingOAuthTenant = ""
 	a.pendingOAuthLoginHint = ""
 	a.pendingOAuthEmail = ""
+	a.oauthMu.Unlock()
 
 	return nil
 }
@@ -612,10 +644,13 @@ func (a *App) CancelOAuthFlow() {
 	a.oauth2Manager.CancelAuthFlow()
 
 	// Clear any pending tokens
+	a.oauthMu.Lock()
 	a.pendingOAuthTokens = nil
 	a.pendingOAuthTenant = ""
 	a.pendingOAuthLoginHint = ""
 	a.pendingOAuthEmail = ""
+	a.pendingCustomProvider = nil
+	a.oauthMu.Unlock()
 
 	wailsRuntime.EventsEmit(a.ctx, "oauth:cancelled", nil)
 }

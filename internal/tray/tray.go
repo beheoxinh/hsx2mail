@@ -11,6 +11,7 @@ package tray
 import (
 	_ "embed"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -73,11 +74,15 @@ func baseIconFor(hasUnread, isDark bool) []byte {
 // iconFor returns the icon to paint, baking the unread count into a red badge
 // when mail is waiting.
 func iconFor(hasUnread, isDark bool) []byte {
+	return iconForSnapshot(hasUnread, int(unreadCount.Load()), isDark)
+}
+
+func iconForSnapshot(hasUnread bool, count int, isDark bool) []byte {
 	base := baseIconFor(hasUnread, isDark)
 	if !hasUnread {
 		return base
 	}
-	return badgeIcon(base, int(unreadCount.Load()), isDark)
+	return badgeIcon(base, count, isDark)
 }
 
 // publish pushes the current state to the shell. Safe before Start and from any
@@ -87,16 +92,21 @@ func iconFor(hasUnread, isDark bool) []byte {
 // setIcon is the single syscall edge of publish; tests swap it to observe
 // publishes without a running systray event loop.
 var setIcon = systray.SetIcon
+var publishMu sync.Mutex
 
 func publish() {
-	setIcon(iconFor(unread.Load(), dark.Load()))
-	updateTooltip()
+	publishMu.Lock()
+	defer publishMu.Unlock()
+	hasUnread := unread.Load()
+	n := unreadCount.Load()
+	isDark := dark.Load()
+	setIcon(iconForSnapshot(hasUnread, int(n), isDark))
+	updateTooltipFor(n)
 }
 
 // updateTooltip sets a helpful hover text on desktops whose tray supports it
 // (GNOME with AppIndicator, KDE, Windows).
-func updateTooltip() {
-	n := unreadCount.Load()
+func updateTooltipFor(n int32) {
 	switch {
 	case n <= 0:
 		systray.SetTooltip("Hsx2Mail — Inbox clear")
@@ -159,6 +169,12 @@ var started atomic.Bool
 // before the first one has returned.
 var quitting atomic.Bool
 
+var (
+	lifecycleMu sync.Mutex
+	doneCh      chan struct{}
+	exitedCh    chan struct{}
+)
+
 // Start creates the tray icon. Safe to call repeatedly: only the first call
 // has an effect. A nil callback disables the matching menu item.
 //
@@ -172,7 +188,24 @@ func Start(cb Callbacks) {
 		return
 	}
 
+	lifecycleMu.Lock()
+	localDone := make(chan struct{})
+	localExited := make(chan struct{})
+	doneCh = localDone
+	exitedCh = localExited
+	lifecycleMu.Unlock()
+
+	var exitOnce sync.Once
+	finishExit := func() {
+		exitOnce.Do(func() {
+			close(localDone)
+			started.Store(false)
+			close(localExited)
+		})
+	}
+
 	go func() {
+		defer finishExit()
 		systray.Run(func() {
 			publish()
 			systray.SetTitle("Hsx2Mail")
@@ -187,6 +220,8 @@ func Start(cb Callbacks) {
 				showC, syncC, quitC := items(show, syncNow, quit)
 				for {
 					select {
+					case <-localDone:
+						return
 					case <-showC:
 						fire(cb.Show)
 					case <-syncC:
@@ -197,14 +232,9 @@ func Start(cb Callbacks) {
 					}
 				}
 			}()
-
-			// Release the started flag only now: systray.Quit() merely signals
-			// the loop, Run returns on its own schedule, and a Start() landing
-			// in that window would otherwise start a second Run.
-			started.Store(false)
 		}, func() {
 			// onExit runs once the icon is gone, so a later Start can rebuild it.
-			started.Store(false)
+			finishExit()
 		})
 	}()
 }
@@ -216,14 +246,17 @@ func Stop() {
 		return
 	}
 	quitting.Store(true)
+	lifecycleMu.Lock()
+	waitCh := exitedCh
+	lifecycleMu.Unlock()
+
 	systray.Quit()
 
-	// The Run goroutine clears `started` when it unwinds; clear `quitting`
-	// after that so a later Start() is not permanently suppressed. A short
-	// bounded wait is enough because Quit is local, not a network round-trip.
-	deadline := time.Now().Add(2 * time.Second)
-	for started.Load() && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	if waitCh != nil {
+		select {
+		case <-waitCh:
+		case <-time.After(2 * time.Second):
+		}
 	}
 	quitting.Store(false)
 }

@@ -197,6 +197,7 @@ func (a *App) SetRunBackground(enabled bool) error {
 		if err := a.settingsStore.SetStartHidden(false); err != nil {
 			return err
 		}
+		a.syncTray()
 		return nil
 	}
 	// The window can now be closed into the background, so a hidden instance
@@ -221,9 +222,7 @@ func (a *App) SetStartHidden(enabled bool) error {
 	if err := a.settingsStore.SetStartHidden(enabled); err != nil {
 		return err
 	}
-	if enabled {
-		a.syncTray()
-	}
+	a.syncTray()
 	return nil
 }
 
@@ -285,9 +284,7 @@ func (a *App) SetAutostart(enabled bool) error {
 		}
 		return err
 	}
-	if enabled {
-		a.syncTray()
-	}
+	a.syncTray()
 	return nil
 }
 

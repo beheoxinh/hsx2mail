@@ -18,6 +18,8 @@ import (
 	"github.com/google/uuid"
 )
 
+var composerSanitizer = email.NewComposerSanitizer()
+
 // Address represents an email address with optional display name
 type Address struct {
 	Name    string `json:"name"`
@@ -212,7 +214,7 @@ func (m *ComposeMessage) ToRFC822() ([]byte, error) {
 	// Outgoing HTML is authored in the webview (and may be pasted), so it is
 	// not script-free by construction. Run it through the strict composer
 	// policy before it becomes a part of the message.
-	htmlBody := email.NewComposerSanitizer().Sanitize(m.HTMLBody)
+	htmlBody := composerSanitizer.Sanitize(m.HTMLBody)
 
 	// Determine message structure
 	hasHTML := htmlBody != ""

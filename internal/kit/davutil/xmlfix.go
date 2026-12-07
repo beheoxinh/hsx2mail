@@ -147,10 +147,14 @@ func (t *XMLFixTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, nil
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	const maxXMLResponseBytes = 32 * 1024 * 1024
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxXMLResponseBytes+1))
 	resp.Body.Close()
 	if err != nil {
 		return nil, fmt.Errorf("davutil.XMLFixTransport: read body: %w", err)
+	}
+	if len(body) > maxXMLResponseBytes {
+		return nil, fmt.Errorf("davutil.XMLFixTransport: response exceeds %d bytes", maxXMLResponseBytes)
 	}
 
 	// Fix 1: normalize getlastmodified date formats.

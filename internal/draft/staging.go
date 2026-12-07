@@ -65,6 +65,16 @@ func (s *StagingStore) Put(content []byte) (string, error) {
 	s.mu.RLock()
 	path, ok := s.files[id]
 	s.mu.RUnlock()
+	if !ok {
+		diskPath := filepath.Join(s.dir, id)
+		if _, statErr := os.Stat(diskPath); statErr == nil {
+			path = diskPath
+			ok = true
+			s.mu.Lock()
+			s.files[id] = diskPath
+			s.mu.Unlock()
+		}
+	}
 	if ok {
 		// Refresh the mtime. The id is content-addressed, so a blob that is
 		// re-staged every time a draft is reopened would otherwise keep the

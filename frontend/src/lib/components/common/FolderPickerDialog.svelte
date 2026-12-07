@@ -47,10 +47,10 @@
     if (open) selectedAccountId = initialAccountId
   })
 
-  // Load folders whenever the selected account changes
+  // Load folders whenever the dialog is open and the selected account changes
   $effect(() => {
     const accountId = selectedAccountId
-    if (!accountId) return
+    if (!open || !accountId) return
     const myVersion = ++loadVersion
     foldersLoading = true
     GetFolders(accountId)
@@ -139,6 +139,7 @@
 
   // Reset focus when search changes or folders change (e.g., account switch)
   $effect(() => {
+    if (!open) return
     void searchQuery
     void allFolders
     const folders = displayFolders()
@@ -194,9 +195,12 @@
         break
     }
   }
+  $effect(() => {
+    if (!active) return
+    window.addEventListener('keydown', handleKeydown)
+    return () => window.removeEventListener('keydown', handleKeydown)
+  })
 </script>
-
-<svelte:window onkeydown={handleKeydown} />
 
 <Dialog.Root bind:open>
   <Dialog.Content class="max-w-sm">

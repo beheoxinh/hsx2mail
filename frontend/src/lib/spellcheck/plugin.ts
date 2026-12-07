@@ -54,6 +54,7 @@ function collectWords(doc: PMNode): WordHit[] {
 }
 
 function decorate(view: EditorView, bad: Set<string>): void {
+  if (view.isDestroyed) return
   const doc = view.state.doc
   const ignored = ignoredFor(view)
   const decos = collectWords(doc)

@@ -17,6 +17,8 @@ var DefaultHKPServers = []string{
 	"https://pgp.mit.edu",
 }
 
+var sharedHKPClient = &http.Client{Timeout: 5 * time.Second}
+
 // LookupHKP queries HKP key servers sequentially for the given email address.
 // Returns the ASCII-armored public key if found, or empty string + nil error if not found.
 // If servers is empty, DefaultHKPServers are used.
@@ -29,10 +31,8 @@ func LookupHKP(email string, servers []string) (string, error) {
 		servers = DefaultHKPServers
 	}
 
-	client := &http.Client{Timeout: 5 * time.Second}
-
 	for _, server := range servers {
-		armored, err := fetchHKP(client, server, email)
+		armored, err := fetchHKP(sharedHKPClient, server, email)
 		if err != nil {
 			continue
 		}

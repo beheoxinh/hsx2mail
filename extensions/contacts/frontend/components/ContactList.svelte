@@ -13,6 +13,7 @@
   // Filter UI is intentionally omitted — comes when contacts gains tags or
   // groups in a later phase.
 
+  import { onDestroy } from 'svelte'
   import Icon from '@iconify/svelte'
   import { _ } from 'svelte-i18n'
   import ListPane from '$lib/components/kit/ListPane.svelte'
@@ -83,6 +84,19 @@
   }
 
   let debounce: ReturnType<typeof setTimeout> | null = null
+  let focusSearchTimer: ReturnType<typeof setTimeout> | null = null
+
+  onDestroy(() => {
+    if (debounce) {
+      clearTimeout(debounce)
+      debounce = null
+    }
+    if (focusSearchTimer) {
+      clearTimeout(focusSearchTimer)
+      focusSearchTimer = null
+    }
+  })
+
   function onSearchInput(e: Event) {
     searchInput = (e.currentTarget as HTMLInputElement).value
     if (debounce) clearTimeout(debounce)
@@ -121,7 +135,9 @@
   function toggleSearchFocus() {
     if (!showSearch) {
       showSearch = true
-      setTimeout(() => {
+      if (focusSearchTimer) clearTimeout(focusSearchTimer)
+      focusSearchTimer = setTimeout(() => {
+        focusSearchTimer = null
         searchInputEl?.focus()
         searchInputEl?.select()
       }, 50)

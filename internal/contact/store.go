@@ -838,6 +838,193 @@ func (s *Store) loadRecordSubTables(rec *Record) error {
 	return nil
 }
 
+// GetRecords batch-loads full contact records (header + all 6 sub-tables)
+// for the given IDs using chunked IN queries, preserving input order.
+// This eliminates the 1+7N query pattern when listing large address books.
+func (s *Store) GetRecords(ids []string) ([]*Record, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	byID := make(map[string]*Record, len(ids))
+	const chunkSize = 400
+
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batch := ids[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		inList := strings.Join(placeholders, ",")
+
+		rows, err := s.db.Query(fmt.Sprintf(`
+			SELECT id, source, COALESCE(kind, ''), COALESCE(source_ref, ''),
+			       COALESCE(fn, ''), COALESCE(n_given, ''), COALESCE(n_family, ''),
+			       COALESCE(org, ''), COALESCE(title, ''), COALESCE(note, ''),
+			       COALESCE(bday, ''), COALESCE(nickname, ''),
+			       COALESCE(photo_data, ''), COALESCE(photo_media_type, ''), COALESCE(photo_url, ''),
+			       COALESCE(vcard_raw, ''), created_at, updated_at
+			FROM contact_records
+			WHERE id IN (%s)`, inList), args...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to batch get records: %w", err)
+		}
+		for rows.Next() {
+			rec := &Record{}
+			var createdAt, updatedAt sql.NullTime
+			if err := rows.Scan(
+				&rec.ID, &rec.Source, &rec.Kind, &rec.SourceRef,
+				&rec.Fn, &rec.NGiven, &rec.NFamily,
+				&rec.Org, &rec.Title, &rec.Note,
+				&rec.Bday, &rec.Nickname,
+				&rec.PhotoData, &rec.PhotoMediaType, &rec.PhotoURL,
+				&rec.VCardRaw, &createdAt, &updatedAt,
+			); err != nil {
+				continue
+			}
+			if createdAt.Valid {
+				rec.CreatedAt = createdAt.Time
+			}
+			if updatedAt.Valid {
+				rec.UpdatedAt = updatedAt.Time
+			}
+			byID[rec.ID] = rec
+		}
+		rows.Close()
+
+		// 1. Emails
+		if emailRows, err := s.db.Query(fmt.Sprintf(`
+			SELECT record_id, email, COALESCE(email_type, ''), is_primary, send_count, last_used, name_overridden
+			FROM contact_emails
+			WHERE record_id IN (%s)
+			ORDER BY is_primary DESC, send_count DESC, email ASC`, inList), args...); err == nil {
+			for emailRows.Next() {
+				var recID string
+				var re RecordEmail
+				var lastUsed sql.NullTime
+				var isPrimary, nameOverridden int
+				if err := emailRows.Scan(&recID, &re.Email, &re.EmailType, &isPrimary, &re.SendCount, &lastUsed, &nameOverridden); err != nil {
+					continue
+				}
+				re.IsPrimary = isPrimary != 0
+				re.NameOverridden = nameOverridden != 0
+				if lastUsed.Valid {
+					re.LastUsed = lastUsed.Time
+				}
+				if rec, ok := byID[recID]; ok {
+					rec.Emails = append(rec.Emails, re)
+				}
+			}
+			emailRows.Close()
+		}
+
+		// 2. Phones
+		if phoneRows, err := s.db.Query(fmt.Sprintf(`
+			SELECT record_id, number, COALESCE(phone_type, ''), is_primary
+			FROM contact_phones WHERE record_id IN (%s)
+			ORDER BY is_primary DESC, number ASC`, inList), args...); err == nil {
+			for phoneRows.Next() {
+				var recID string
+				var rp RecordPhone
+				var isPrimary int
+				if err := phoneRows.Scan(&recID, &rp.Number, &rp.PhoneType, &isPrimary); err != nil {
+					continue
+				}
+				rp.IsPrimary = isPrimary != 0
+				if rec, ok := byID[recID]; ok {
+					rec.Phones = append(rec.Phones, rp)
+				}
+			}
+			phoneRows.Close()
+		}
+
+		// 3. Addresses
+		if addrRows, err := s.db.Query(fmt.Sprintf(`
+			SELECT record_id, COALESCE(addr_type, ''), COALESCE(street, ''), COALESCE(city, ''),
+			       COALESCE(region, ''), COALESCE(postcode, ''), COALESCE(country, '')
+			FROM contact_addresses WHERE record_id IN (%s)
+			ORDER BY idx ASC`, inList), args...); err == nil {
+			for addrRows.Next() {
+				var recID string
+				var ra RecordAddress
+				if err := addrRows.Scan(&recID, &ra.AddrType, &ra.Street, &ra.City, &ra.Region, &ra.Postcode, &ra.Country); err != nil {
+					continue
+				}
+				if rec, ok := byID[recID]; ok {
+					rec.Addresses = append(rec.Addresses, ra)
+				}
+			}
+			addrRows.Close()
+		}
+
+		// 4. URLs
+		if urlRows, err := s.db.Query(fmt.Sprintf(`
+			SELECT record_id, url, COALESCE(url_type, '')
+			FROM contact_urls WHERE record_id IN (%s)
+			ORDER BY url ASC`, inList), args...); err == nil {
+			for urlRows.Next() {
+				var recID string
+				var ru RecordURL
+				if err := urlRows.Scan(&recID, &ru.URL, &ru.URLType); err != nil {
+					continue
+				}
+				if rec, ok := byID[recID]; ok {
+					rec.URLs = append(rec.URLs, ru)
+				}
+			}
+			urlRows.Close()
+		}
+
+		// 5. IMPPs
+		if imppRows, err := s.db.Query(fmt.Sprintf(`
+			SELECT record_id, handle, COALESCE(impp_type, '')
+			FROM contact_impps WHERE record_id IN (%s)
+			ORDER BY handle ASC`, inList), args...); err == nil {
+			for imppRows.Next() {
+				var recID string
+				var ri RecordIMPP
+				if err := imppRows.Scan(&recID, &ri.Handle, &ri.IMPPType); err != nil {
+					continue
+				}
+				if rec, ok := byID[recID]; ok {
+					rec.IMPPs = append(rec.IMPPs, ri)
+				}
+			}
+			imppRows.Close()
+		}
+
+		// 6. Categories
+		if catRows, err := s.db.Query(fmt.Sprintf(`
+			SELECT record_id, category FROM contact_categories WHERE record_id IN (%s) ORDER BY category ASC`,
+			inList), args...); err == nil {
+			for catRows.Next() {
+				var recID, cat string
+				if err := catRows.Scan(&recID, &cat); err != nil {
+					continue
+				}
+				if rec, ok := byID[recID]; ok {
+					rec.Categories = append(rec.Categories, cat)
+				}
+			}
+			catRows.Close()
+		}
+	}
+
+	out := make([]*Record, 0, len(ids))
+	for _, id := range ids {
+		if rec, ok := byID[id]; ok {
+			out = append(out, rec)
+		}
+	}
+	return out, nil
+}
+
 // ListRecords returns contact records matching the filter, with sub-table data
 // populated for each. Records are ordered by fn ASC for stable display in the
 // Contacts pane. The filter scopes by source/kind/source_ref and supports a
@@ -892,19 +1079,7 @@ func (s *Store) ListRecords(filter RecordFilter) ([]*Record, error) {
 		ids = append(ids, id)
 	}
 
-	records := make([]*Record, 0, len(ids))
-	for _, id := range ids {
-		rec, err := s.GetRecord(id)
-		if err != nil {
-			s.log.Warn().Err(err).Str("id", id).Msg("Failed to fetch record")
-			continue
-		}
-		if rec == nil {
-			continue
-		}
-		records = append(records, rec)
-	}
-	return records, nil
+	return s.GetRecords(ids)
 }
 
 // DBOrTx is the minimal interface satisfied by both *sql.DB and *sql.Tx —

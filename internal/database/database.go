@@ -19,15 +19,15 @@ import (
 const (
 	// MaxOpenConns limits concurrent database connections.
 	// SQLite with WAL mode only supports one writer at a time, so having many
-	// connections just increases lock contention. Keep this modest.
-	MaxOpenConns = 12
+	// connections just increases lock contention and per-connection page caches.
+	MaxOpenConns = 6
 
 	// BaseIdleConns is the minimum number of idle connections to keep.
-	BaseIdleConns = 3
+	BaseIdleConns = 2
 
 	// MaxIdleConns is the maximum number of idle connections to keep.
 	// This is capped to prevent excessive memory usage from warm connections.
-	MaxIdleConns = 6
+	MaxIdleConns = 4
 
 	// IdleConnsPerAccount is how many additional idle connections to keep per account.
 	IdleConnsPerAccount = 1
@@ -64,7 +64,7 @@ func Open(path string) (*DB, error) {
 	// SQLite refuses to block a lock upgrade that would invalidate a snapshot
 	// another connection is holding. That surfaced as "database is locked"
 	// whenever sync (writer) and the UI's read queries overlapped.
-	dsn := fmt.Sprintf("file:%s?_txlock=immediate&_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=cache_size(-64000)&_pragma=wal_autocheckpoint(1000)&_pragma=journal_size_limit(67108864)", path)
+	dsn := fmt.Sprintf("file:%s?_txlock=immediate&_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(134217728)&_pragma=wal_autocheckpoint(1000)&_pragma=journal_size_limit(67108864)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
@@ -75,6 +75,7 @@ func Open(path string) (*DB, error) {
 	// MaxIdleConns: Start low, will be scaled dynamically based on account count
 	db.SetMaxOpenConns(MaxOpenConns)
 	db.SetMaxIdleConns(BaseIdleConns)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 
 	// Test connection - this actually creates the file if it doesn't exist
 	if err := db.Ping(); err != nil {
@@ -118,6 +119,17 @@ func (db *DB) UpdateIdleConns(numAccounts int) {
 		Msg("Updated database connection pool")
 }
 
+// SetPoolLimits overrides the pool's max open and idle connection counts.
+// Used by detached composer windows to keep a tiny footprint alongside the main app.
+func (db *DB) SetPoolLimits(maxOpen, maxIdle int) {
+	if maxOpen > 0 {
+		db.SetMaxOpenConns(maxOpen)
+	}
+	if maxIdle >= 0 {
+		db.SetMaxIdleConns(maxIdle)
+	}
+}
+
 // Close closes the database connection
 func (db *DB) Close() error {
 	return db.DB.Close()
@@ -133,8 +145,54 @@ func (db *DB) Close() error {
 // ticker: a busy reader just makes the checkpoint a no-op for that pass rather
 // than blocking a sync writer.
 func (db *DB) Checkpoint() error {
-	if _, err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+	var busy, logPages, checkpointed int
+	if err := db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logPages, &checkpointed); err != nil {
 		return fmt.Errorf("failed to checkpoint WAL: %w", err)
+	}
+	if busy != 0 {
+		db.log.Debug().Int("busy", busy).Int("logPages", logPages).Int("checkpointed", checkpointed).Msg("WAL checkpoint was partially blocked by readers")
+	}
+	return nil
+}
+
+// MaintainStorage ensures incremental auto-vacuum is enabled and reclaims
+// excessive dead freelist pages. Safe to run during single-process preflight
+// before background workers start.
+func (db *DB) MaintainStorage() error {
+	var autoVacuum, pageCount, freelistCount int
+	if err := db.QueryRow("PRAGMA auto_vacuum").Scan(&autoVacuum); err != nil {
+		return fmt.Errorf("query auto_vacuum: %w", err)
+	}
+	if err := db.QueryRow("PRAGMA page_count").Scan(&pageCount); err != nil {
+		return fmt.Errorf("query page_count: %w", err)
+	}
+	if err := db.QueryRow("PRAGMA freelist_count").Scan(&freelistCount); err != nil {
+		return fmt.Errorf("query freelist_count: %w", err)
+	}
+
+	// Changing auto_vacuum from NONE (0) to INCREMENTAL (2) requires a full VACUUM
+	// to rewrite the header and move freelist pages to the end. Also run a full
+	// VACUUM if dead freelist pages exceed 50% of a non-trivial DB (>1000 pages).
+	if autoVacuum != 2 || (freelistCount > 1000 && freelistCount*2 > pageCount) {
+		db.log.Info().
+			Int("autoVacuum", autoVacuum).
+			Int("pageCount", pageCount).
+			Int("freelistCount", freelistCount).
+			Msg("Reclaiming dead SQLite pages and enabling incremental auto_vacuum")
+		if _, err := db.Exec("PRAGMA auto_vacuum = INCREMENTAL"); err != nil {
+			return fmt.Errorf("set auto_vacuum=INCREMENTAL: %w", err)
+		}
+		if _, err := db.Exec("VACUUM"); err != nil {
+			return fmt.Errorf("vacuum database: %w", err)
+		}
+		_ = db.Checkpoint()
+		return nil
+	}
+
+	if freelistCount > 500 {
+		if _, err := db.Exec("PRAGMA incremental_vacuum(1000)"); err != nil {
+			return fmt.Errorf("incremental_vacuum: %w", err)
+		}
 	}
 	return nil
 }
@@ -163,12 +221,17 @@ func (db *DB) StartCheckpointRoutine(ctx context.Context) {
 		case <-ticker.C:
 			if err := db.Checkpoint(); err != nil {
 				db.log.Error().Err(err).Msg("Periodic WAL checkpoint failed")
-				continue
+			}
+			var freelistCount int
+			if err := db.QueryRow("PRAGMA freelist_count").Scan(&freelistCount); err == nil && freelistCount > 500 {
+				if _, vErr := db.Exec("PRAGMA incremental_vacuum(500)"); vErr != nil {
+					db.log.Debug().Err(vErr).Msg("Periodic incremental_vacuum failed")
+				}
 			}
 			if err := db.Optimize(); err != nil {
 				db.log.Debug().Err(err).Msg("Periodic PRAGMA optimize failed")
 			}
-			db.log.Debug().Msg("Periodic WAL checkpoint completed")
+			db.log.Debug().Msg("Periodic WAL maintenance completed")
 		case <-ctx.Done():
 			db.log.Debug().Msg("WAL checkpoint routine stopped")
 			return

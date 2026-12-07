@@ -110,15 +110,7 @@ func filterSidebarFolders(a *App, accountID string, folders []*folder.Folder) []
 
 // SyncFolders synchronizes the folder list with the IMAP server
 func (a *App) SyncFolders(accountID string) error {
-	log := logging.WithComponent("app")
-	err := a.syncEngine.SyncFolders(a.ctx, accountID)
-	if err == nil {
-		// Checkpoint WAL after heavy sync operation
-		if checkpointErr := a.db.Checkpoint(); checkpointErr != nil {
-			log.Warn().Err(checkpointErr).Msg("WAL checkpoint after SyncFolders failed")
-		}
-	}
-	return err
+	return a.syncEngine.SyncFolders(a.ctx, accountID)
 }
 
 // GetAccountFoldersForMapping returns all folders for an account (for folder mapping UI).

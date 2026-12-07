@@ -3,6 +3,7 @@ package backend
 import (
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/beheoxinh/hsx2mail/internal/carddav"
 	coreapi "github.com/beheoxinh/hsx2mail/internal/core/api/v1"
@@ -56,6 +57,7 @@ func (a *API) httpClientForSource(source *carddav.Source, scope coreapi.AuthScop
 		return nil, fmt.Errorf("contacts: httpClientForSource: get standalone token for %s: %w", source.ID, err)
 	}
 	return &http.Client{
+		Timeout:   60 * time.Second,
 		Transport: &bearerTransport{token: token},
 	}, nil
 }

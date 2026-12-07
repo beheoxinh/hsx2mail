@@ -87,7 +87,11 @@ func (m *linuxAutostartManager) portalRequestBackground(autostart bool) error {
 
 	// Compute expected request path from our unique bus name and handle token.
 	// Unique name is like ":1.42" → remove ":" and replace "." with "_" → "1_42"
-	sender := conn.Names()[0]
+	names := conn.Names()
+	if len(names) == 0 || len(names[0]) < 2 {
+		return fmt.Errorf("missing D-Bus unique name")
+	}
+	sender := names[0]
 	senderPath := strings.ReplaceAll(sender[1:], ".", "_")
 	requestPath := dbus.ObjectPath(fmt.Sprintf(
 		"/org/freedesktop/portal/desktop/request/%s/%s", senderPath, handleToken,

@@ -48,12 +48,16 @@
     loading = true
     try {
       const result = await GetAttachments(msgId)
+      if (msgId !== messageId) return
       attachments = result || []
     } catch (err) {
+      if (msgId !== messageId) return
       console.error('Failed to load attachments:', err)
       attachments = []
     } finally {
-      loading = false
+      if (msgId === messageId) {
+        loading = false
+      }
     }
   }
 

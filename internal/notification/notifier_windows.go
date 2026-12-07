@@ -20,10 +20,13 @@ const (
 
 // windowsNotifier uses Windows Toast notifications with COM activation
 // for click handling via the go-toast/v2 library.
+const maxTrackedWindowsNotifications = 256
+
 type windowsNotifier struct {
 	appName       string
 	clickHandler  ClickHandler
 	notifications map[string]NotificationData
+	order         []string
 	mu            sync.RWMutex
 	log           zerolog.Logger
 	idCounter     uint64
@@ -77,12 +80,17 @@ func (n *windowsNotifier) Start(ctx context.Context) error {
 		n.mu.Unlock()
 	})
 
+	n.mu.Lock()
 	n.initialized = true
+	n.mu.Unlock()
 	n.log.Info().Msg("Windows notification support started (Toast/COM)")
 	return nil
 }
 
 func (n *windowsNotifier) Stop() {
+	n.mu.Lock()
+	n.initialized = false
+	n.mu.Unlock()
 	n.log.Info().Msg("Windows notification listener stopped")
 }
 
@@ -96,16 +104,25 @@ func (n *windowsNotifier) generateNotificationID() string {
 }
 
 func (n *windowsNotifier) Show(notif Notification) (uint32, error) {
-	if !n.initialized {
+	n.mu.RLock()
+	initialized := n.initialized
+	n.mu.RUnlock()
+	if !initialized {
 		n.log.Debug().Str("title", notif.Title).Msg("Notification skipped (not initialized)")
 		return 0, nil
 	}
 
 	id := n.generateNotificationID()
 
-	// Store notification data for click handling
+	// Store notification data for click handling (capped FIFO eviction).
 	n.mu.Lock()
 	n.notifications[id] = notif.Data
+	n.order = append(n.order, id)
+	for len(n.notifications) > maxTrackedWindowsNotifications && len(n.order) > 0 {
+		oldest := n.order[0]
+		n.order = n.order[1:]
+		delete(n.notifications, oldest)
+	}
 	n.mu.Unlock()
 
 	// Build toast XML with launch attribute containing our notification ID.

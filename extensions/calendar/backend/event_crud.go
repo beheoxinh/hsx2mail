@@ -679,22 +679,21 @@ func validateInput(in EventInput) error {
 }
 
 func (a *API) lookupCalendarAndSource(calendarID string) (*Calendar, *Source, error) {
-	sources, err := a.store.ListSources()
+	cal, err := a.store.GetCalendar(calendarID)
 	if err != nil {
 		return nil, nil, err
 	}
-	for i := range sources {
-		cals, err := a.store.ListCalendars(sources[i].ID)
-		if err != nil {
-			continue
-		}
-		for j := range cals {
-			if cals[j].ID == calendarID {
-				return &cals[j], &sources[i], nil
-			}
-		}
+	if cal == nil {
+		return nil, nil, fmt.Errorf("calendar: calendar %q not found", calendarID)
 	}
-	return nil, nil, fmt.Errorf("calendar: calendar %q not found", calendarID)
+	src, err := a.store.GetSource(cal.SourceID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if src == nil {
+		return nil, nil, fmt.Errorf("calendar: source %q not found for calendar %q", cal.SourceID, calendarID)
+	}
+	return cal, src, nil
 }
 
 func rruleText(spec *RecurrenceSpec) string {

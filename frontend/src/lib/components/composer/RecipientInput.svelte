@@ -6,7 +6,7 @@
 </script>
 
 <script lang="ts">
-import { getContext } from 'svelte'
+import { getContext, onDestroy } from 'svelte'
   import Icon from '@iconify/svelte'
   // @ts-ignore - Wails generated imports
   import { smtp, contact } from '../../../../wailsjs/go/models'
@@ -41,9 +41,24 @@ import { getContext } from 'svelte'
   let inputElement: HTMLInputElement
   let containerElement: HTMLDivElement
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
+  let blurTimer: ReturnType<typeof setTimeout> | null = null
+  let searchGeneration = 0
+
+  onDestroy(() => {
+    searchGeneration++
+    if (debounceTimer) {
+      clearTimeout(debounceTimer)
+      debounceTimer = null
+    }
+    if (blurTimer) {
+      clearTimeout(blurTimer)
+      blurTimer = null
+    }
+  })
 
   // Search contacts as user types
   async function searchContacts(query: string) {
+    const gen = ++searchGeneration
     if (query.length < 2) {
       suggestions = []
       showSuggestions = false
@@ -52,10 +67,12 @@ import { getContext } from 'svelte'
 
     try {
       const results = await doSearchContacts(query, 10)
+      if (gen !== searchGeneration) return
       suggestions = results || []
       showSuggestions = suggestions.length > 0
       selectedIndex = -1
     } catch (err) {
+      if (gen !== searchGeneration) return
       console.error('Failed to search contacts:', err)
       suggestions = []
     }
@@ -251,7 +268,9 @@ import { getContext } from 'svelte'
     // Delay hiding to allow click on suggestion (mousedown-based selection
     // runs before blur and clears inputValue, so the auto-commit below becomes
     // a no-op for that path).
-    setTimeout(() => {
+    if (blurTimer) clearTimeout(blurTimer)
+    blurTimer = setTimeout(() => {
+      blurTimer = null
       showSuggestions = false
       // Auto-commit typed text on blur so the user doesn't have to press
       // Tab/Enter to turn a typed address into a chip. Invalid input is left

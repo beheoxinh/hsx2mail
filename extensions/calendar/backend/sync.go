@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-ical"
@@ -42,7 +43,9 @@ type Syncer struct {
 	busy   map[string]bool
 	busyMu sync.Mutex
 
-	unsubs []coreapi.Unsubscribe
+	subscribeOnceGuard sync.Once
+	wakeSyncRunning    atomic.Bool
+	unsubs             []coreapi.Unsubscribe
 }
 
 // NewSyncer constructs a Syncer. Caller must call Start to begin the
@@ -50,6 +53,7 @@ type Syncer struct {
 // (CalDAV + local sources sync without auth; the per-source Drain step
 // is skipped without a queue).
 func NewSyncer(store *Store, secrets coreapi.Secrets, events coreapi.EventBus, settings SettingsStore, auth coreapi.Auth, queue *PendingQueue, log coreapi.Logger) *Syncer {
+	parentCtx, parentCancel := context.WithCancel(context.Background())
 	return &Syncer{
 		store:         store,
 		secrets:       secrets,
@@ -58,6 +62,8 @@ func NewSyncer(store *Store, secrets coreapi.Secrets, events coreapi.EventBus, s
 		queue:         queue,
 		settings:      settings,
 		log:           log,
+		parentCtx:     parentCtx,
+		parentCancel:  parentCancel,
 		sourceCancels: make(map[string]context.CancelFunc),
 		busy:          make(map[string]bool),
 	}
@@ -100,12 +106,40 @@ func (s *Syncer) AddSource(sourceID string, intervalMin int) {
 	if intervalMin <= 0 {
 		intervalMin = 15
 	}
+	s.mu.Lock()
+	if s.parentCtx == nil {
+		s.parentCtx, s.parentCancel = context.WithCancel(context.Background())
+	}
+	parentCtx := s.parentCtx
+	s.mu.Unlock()
+
 	s.startSourceLoop(sourceID, time.Duration(intervalMin)*time.Minute)
 	go func() {
-		ctx, cancel := context.WithTimeout(s.parentCtx, 2*time.Minute)
+		ctx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 		defer cancel()
 		_ = s.SyncSource(ctx, sourceID)
 	}()
+}
+
+// Stop cancels all per-source tickers/workers and unsubscribes from host events.
+func (s *Syncer) Stop() {
+	s.mu.Lock()
+	if s.parentCancel != nil {
+		s.parentCancel()
+	}
+	for id, cancel := range s.sourceCancels {
+		cancel()
+		delete(s.sourceCancels, id)
+	}
+	unsubs := s.unsubs
+	s.unsubs = nil
+	s.mu.Unlock()
+
+	for _, unsub := range unsubs {
+		if unsub != nil {
+			unsub()
+		}
+	}
 }
 
 // RemoveSource cancels the goroutine for a deleted source. Called by the
@@ -338,22 +372,41 @@ func (s *Syncer) startSourceLoop(sourceID string, interval time.Duration) {
 	}()
 }
 
-// subscribeOnce wires the system event handlers exactly once. Idempotent.
-var subscribeOnceGuard sync.Once
-
+// subscribeOnce wires the system event handlers once per Syncer instance.
 func (s *Syncer) subscribeOnce() {
-	subscribeOnceGuard.Do(func() {
+	s.subscribeOnceGuard.Do(func() {
+		if s.events == nil {
+			return
+		}
+		triggerAsyncSync := func() {
+			// Single-flight coalescing so EventBus.Publish never blocks on CalDAV HTTP I/O.
+			if !s.wakeSyncRunning.CompareAndSwap(false, true) {
+				return
+			}
+			s.mu.Lock()
+			parentCtx := s.parentCtx
+			if parentCtx == nil {
+				parentCtx = context.Background()
+			}
+			s.mu.Unlock()
+
+			go func() {
+				defer s.wakeSyncRunning.Store(false)
+				ctx, cancel := context.WithTimeout(parentCtx, 5*time.Minute)
+				defer cancel()
+				_ = s.SyncAllSources(ctx)
+			}()
+		}
+
 		wakeUnsub, _ := s.events.Subscribe("system:wake", func(_ any) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer cancel()
-			_ = s.SyncAllSources(ctx)
+			triggerAsyncSync()
 		})
 		netUnsub, _ := s.events.Subscribe("system:network-online", func(_ any) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer cancel()
-			_ = s.SyncAllSources(ctx)
+			triggerAsyncSync()
 		})
+		s.mu.Lock()
 		s.unsubs = append(s.unsubs, wakeUnsub, netUnsub)
+		s.mu.Unlock()
 	})
 }
 

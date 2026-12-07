@@ -31,7 +31,11 @@ func PortalSaveFile(title, suggestedName, directory string) (string, error) {
 	handleToken := fmt.Sprintf("hsx2mail_%d", time.Now().UnixNano())
 
 	// Compute expected request path from our unique bus name and handle token
-	sender := conn.Names()[0]
+	names := conn.Names()
+	if len(names) == 0 || len(names[0]) < 2 {
+		return "", fmt.Errorf("missing D-Bus unique name")
+	}
+	sender := names[0]
 	senderPath := strings.ReplaceAll(sender[1:], ".", "_")
 	requestPath := dbus.ObjectPath(fmt.Sprintf(
 		"/org/freedesktop/portal/desktop/request/%s/%s", senderPath, handleToken,
@@ -137,7 +141,11 @@ func PortalSaveFiles(title string, filenames []string, directory string) ([]stri
 
 	handleToken := fmt.Sprintf("hsx2mail_%d", time.Now().UnixNano())
 
-	sender := conn.Names()[0]
+	names := conn.Names()
+	if len(names) == 0 || len(names[0]) < 2 {
+		return nil, fmt.Errorf("missing D-Bus unique name")
+	}
+	sender := names[0]
 	senderPath := strings.ReplaceAll(sender[1:], ".", "_")
 	requestPath := dbus.ObjectPath(fmt.Sprintf(
 		"/org/freedesktop/portal/desktop/request/%s/%s", senderPath, handleToken,

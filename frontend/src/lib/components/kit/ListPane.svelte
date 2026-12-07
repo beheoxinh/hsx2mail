@@ -14,6 +14,8 @@
   // here. This lets Alt+H/L cycle uniformly across mail and extension panes.
 
   import { onMount, type Snippet } from 'svelte'
+  import { createVirtualizer } from '@tanstack/svelte-virtual'
+  import type { VirtualItem } from '@tanstack/virtual-core'
   import { KEY } from '$lib/keyboard/shortcuts'
   import { setFocusedPane, getFocusedPane, isPaneFlashing, registerPaneNav, type FocusablePane } from '$lib/stores/keyboard.svelte'
 
@@ -116,19 +118,65 @@
     }
   })
 
-  // When selectedId changes (keyboard nav or programmatic select), scroll the
-  // matching row into view. ListRow sets aria-selected="true" on the active
-  // row — query for that. queueMicrotask defers the lookup so the DOM has
-  // settled with the new aria-selected state by the time we read it.
-  // block:'nearest' is a no-op when the row is already in view (mouse clicks),
-  // so this only kicks in when the user navigates with j/k or arrow keys.
+  const VIRTUALIZE_THRESHOLD = 50
+  const isVirtualized = $derived(items.length > VIRTUALIZE_THRESHOLD)
+  let virtualRows = $state<readonly VirtualItem[]>([])
+  let virtualSize = $state(0)
+  let lastVirtSignature = ''
+
+  const rowVirtualizer = createVirtualizer<HTMLDivElement, HTMLElement>({
+    getScrollElement: () => scrollRegionRef,
+    count: 0,
+    estimateSize: () => 56,
+    getItemKey: (index) => items[index]?.id ?? `missing-${index}`,
+    overscan: 8,
+  })
+
+  $effect.pre(() => {
+    const virtCount = isVirtualized ? items.length : 0
+    const sig = `${scrollRegionRef ? 1 : 0}:${virtCount}`
+    if (sig === lastVirtSignature) return
+    lastVirtSignature = sig
+    $rowVirtualizer.setOptions({ count: virtCount })
+  })
+
   $effect(() => {
-    const _ = selectedId  // dep-tracked
-    if (!scrollRegionRef || selectedId == null) return
+    if (!isVirtualized) {
+      virtualRows = []
+      virtualSize = 0
+      return
+    }
+    void items.length
+    void scrollRegionRef
+    virtualRows = $rowVirtualizer.getVirtualItems()
+    virtualSize = $rowVirtualizer.getTotalSize()
+  })
+
+  function measureRow(node: HTMLElement) {
+    queueMicrotask(() => $rowVirtualizer.measureElement(node))
+    return {
+      destroy() {
+        queueMicrotask(() => $rowVirtualizer.measureElement(null))
+      },
+    }
+  }
+
+  // When selectedId changes (keyboard nav or programmatic select), scroll the
+  // matching row into view.
+  $effect(() => {
+    const currentId = selectedId  // dep-tracked
+    if (!scrollRegionRef || currentId == null) return
+    if (isVirtualized) {
+      const idx = indexOf(currentId)
+      if (idx >= 0) {
+        $rowVirtualizer.scrollToIndex(idx, { align: 'auto', behavior: 'smooth' })
+      }
+      return
+    }
     queueMicrotask(() => {
       if (!scrollRegionRef) return
-      const row = scrollRegionRef.querySelector('[aria-selected="true"]') as HTMLElement | null
-      row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      const el = scrollRegionRef.querySelector('[aria-selected="true"]') as HTMLElement | null
+      el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
     })
   })
 
@@ -287,6 +335,22 @@
       {:else}
         <p class="m-4 text-sm text-muted-foreground">No items.</p>
       {/if}
+    {:else if isVirtualized}
+      <div style="height: {virtualSize}px; position: relative; width: 100%">
+        {#each virtualRows as vrow (vrow.key)}
+          {@const item = items[vrow.index]}
+          {#if item}
+            <div
+              data-index={vrow.index}
+              use:measureRow
+              class="absolute top-0 left-0 w-full"
+              style="transform: translateY({vrow.start}px)"
+            >
+              {@render row(item, { selected: item.id === selectedId })}
+            </div>
+          {/if}
+        {/each}
+      </div>
     {:else}
       {#each items as item (item.id)}
         {@render row(item, { selected: item.id === selectedId })}

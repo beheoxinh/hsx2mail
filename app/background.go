@@ -109,20 +109,29 @@ func (a *App) processIdleEvents(ctx context.Context) {
 	defer recoverPanic("app.idle", "process IDLE events")
 	log := logging.WithComponent("app.idle")
 
-	// Per-account debounce for flag-change re-syncs. A single read/unread action
-	// on another client can emit a burst of unilateral FETCHes; coalesce them
-	// into one inbox flag re-sync so IDLE stays light. Accessed only from this
-	// goroutine, so no lock needed.
 	flagDebounce := make(map[string]*time.Timer)
-	// Same idea for EXPUNGE: a bulk delete/move on another client emits a burst
-	// of EXPUNGEs; coalesce them into one lightweight deletion reconcile.
 	expungeDebounce := make(map[string]*time.Timer)
+	defer func() {
+		for _, t := range flagDebounce {
+			if t != nil {
+				t.Stop()
+			}
+		}
+		for _, t := range expungeDebounce {
+			if t != nil {
+				t.Stop()
+			}
+		}
+	}()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case event := <-a.idleManager.Events():
+		case event, ok := <-a.idleManager.Events():
+			if !ok {
+				return
+			}
 			log.Debug().
 				Str("type", event.Type.String()).
 				Str("accountID", event.AccountID).
@@ -132,32 +141,23 @@ func (a *App) processIdleEvents(ctx context.Context) {
 
 			switch event.Type {
 			case imap.EventNewMail:
-				// New mail arrived - trigger sync for this account's INBOX
-				go a.handleIdleNewMail(event)
+				// Coalesce rapid EXISTS bursts per account so at most one worker runs per account.
+				a.enqueueIdleNewMail(event)
 
 			case imap.EventExpunge:
-				// A message was removed on the server. RFC-strict servers (Dovecot,
-				// mailcow, etc.) signal a delete with EXPUNGE only — no follow-up
-				// EXISTS — so, unlike Gmail, nothing trips the new-mail path and the
-				// deletion would otherwise wait for the next scheduled sync. Debounce
-				// a burst (bulk delete/move) into one lightweight reconcile whose UID
-				// diff removes the rows. INBOX only, matching IDLE's scope.
 				acctID := event.AccountID
 				if t := expungeDebounce[acctID]; t != nil {
 					t.Stop()
 				}
 				expungeDebounce[acctID] = time.AfterFunc(idleExpungeDebounce, func() {
+					if ctx.Err() != nil {
+						return
+					}
 					a.handleIdleExpunge(acctID)
 				})
 
 			case imap.EventFlagsChanged:
-				// A flag changed on the server. Debounce, then re-sync the inbox
-				// flags so read/unread state realigns in near real-time — INBOX
-				// only, matching IDLE's scope.
 				acctID := event.AccountID
-				// Ignore the echo of our OWN flag writes so reading mail in
-				// Hsx2Mail doesn't trigger a self-inflicted sync; only other
-				// clients' changes re-sync.
 				if a.recentOwnFlagChange(acctID) {
 					log.Debug().Str("accountID", acctID).Msg("Ignoring IDLE flag echo of our own change")
 					break
@@ -166,11 +166,50 @@ func (a *App) processIdleEvents(ctx context.Context) {
 					t.Stop()
 				}
 				flagDebounce[acctID] = time.AfterFunc(idleFlagResyncDebounce, func() {
+					if ctx.Err() != nil {
+						return
+					}
 					a.handleIdleFlagsChanged(acctID)
 				})
 			}
 		}
 	}
+}
+
+// enqueueIdleNewMail coalesces bursty IDLE EventNewMail events per account so
+// we do not spawn unbounded concurrent sync goroutines on rapid EXISTS arrivals.
+func (a *App) enqueueIdleNewMail(event imap.MailEvent) {
+	a.syncMu.Lock()
+	if a.idleNewMailActive == nil {
+		a.idleNewMailActive = make(map[string]bool)
+	}
+	if a.idleNewMailPending == nil {
+		a.idleNewMailPending = make(map[string]imap.MailEvent)
+	}
+	if a.idleNewMailActive[event.AccountID] {
+		a.idleNewMailPending[event.AccountID] = event
+		a.syncMu.Unlock()
+		return
+	}
+	a.idleNewMailActive[event.AccountID] = true
+	a.syncMu.Unlock()
+
+	go func(ev imap.MailEvent) {
+		for {
+			a.handleIdleNewMail(ev)
+			a.syncMu.Lock()
+			next, hasPending := a.idleNewMailPending[ev.AccountID]
+			if hasPending {
+				delete(a.idleNewMailPending, ev.AccountID)
+				a.syncMu.Unlock()
+				ev = next
+				continue
+			}
+			delete(a.idleNewMailActive, ev.AccountID)
+			a.syncMu.Unlock()
+			return
+		}
+	}(event)
 }
 
 // idleResyncRetryDelay is how long a deferred IDLE new-mail event waits
@@ -341,7 +380,9 @@ func (a *App) handleIdleNewMail(event imap.MailEvent) {
 			return
 		}
 		ctx, cancel := context.WithCancel(a.ctx)
-		a.syncContexts[syncKey] = cancel
+		myID := a.syncSeq.Add(1)
+		a.syncContexts[syncKey] = syncEntry{cancel: cancel, id: myID}
+		sem := a.bodyFetchSem
 		a.syncMu.Unlock()
 
 		go func(syncCtx context.Context, syncDays int, fID string, key string) {
@@ -349,8 +390,11 @@ func (a *App) handleIdleNewMail(event imap.MailEvent) {
 
 			// Cleanup context on completion
 			defer func() {
+				cancel()
 				a.syncMu.Lock()
-				delete(a.syncContexts, key)
+				if cur, exists := a.syncContexts[key]; exists && cur.id == myID {
+					delete(a.syncContexts, key)
+				}
 				a.syncMu.Unlock()
 
 				// Only emit messages:updated if folder:synced wasn't already emitted
@@ -385,6 +429,20 @@ func (a *App) handleIdleNewMail(event imap.MailEvent) {
 				}
 			}()
 
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-syncCtx.Done():
+					folderSynced = true
+					wailsRuntime.EventsEmit(a.ctx, "folder:synced", map[string]interface{}{
+						"accountId": event.AccountID,
+						"folderId":  fID,
+					})
+					return
+				}
+			}
+
 			bodyErr := a.syncEngine.FetchBodiesInBackground(syncCtx, event.AccountID, fID, syncDays)
 			if bodyErr != nil {
 				if syncCtx.Err() != nil {
@@ -413,11 +471,6 @@ func (a *App) handleIdleNewMail(event imap.MailEvent) {
 				})
 			}
 		}(ctx, syncPeriodDays, folderID, syncKey)
-	}
-
-	// Notify about new mail if any
-	if newMailInfo != nil && newMailInfo.Count > 0 {
-		a.handleNewMailNotification(*newMailInfo)
 	}
 }
 
@@ -471,6 +524,9 @@ const (
 
 func (a *App) reconcileInboxFlags(accountID string, attempt int) {
 	defer recoverPanic("app.idle", "handle IDLE flags changed")
+	if a.ctx == nil || a.ctx.Err() != nil {
+		return
+	}
 	log := logging.WithComponent("app.idle")
 
 	inbox, _ := a.folderStore.GetByType(accountID, folder.TypeInbox)
@@ -493,6 +549,9 @@ func (a *App) reconcileInboxFlags(accountID string, attempt int) {
 		}
 		log.Debug().Str("syncKey", syncKey).Int("attempt", attempt).Msg("IDLE flag re-sync busy - retrying shortly")
 		time.AfterFunc(idleFlagBusyRetryDelay, func() {
+			if a.ctx == nil || a.ctx.Err() != nil {
+				return
+			}
 			a.reconcileInboxFlags(accountID, attempt+1)
 		})
 		return
@@ -533,6 +592,9 @@ func (a *App) reconcileInboxFlags(accountID string, attempt int) {
 // INBOX only.
 func (a *App) handleIdleExpunge(accountID string) {
 	defer recoverPanic("app.idle", "handle IDLE expunge")
+	if a.ctx == nil || a.ctx.Err() != nil {
+		return
+	}
 	log := logging.WithComponent("app.idle")
 
 	inbox, _ := a.folderStore.GetByType(accountID, folder.TypeInbox)
@@ -555,22 +617,19 @@ func (a *App) handleIdleExpunge(accountID string) {
 	log.Debug().Str("accountID", accountID).Msg("Messages expunged via IDLE, reconciling inbox deletions (lightweight)")
 	_, syncErr := a.syncScheduler.SyncAccountInboxBlocking(accountID)
 
-	// Always emit folder:synced: the sync emits progress that drives the sidebar
-	// indicator, so we emit the matching completion (clears the bar) and reload
-	// the message list with any deleted rows removed.
+	if errors.Is(syncErr, sync.ErrSyncBusy) {
+		// A sync is already reconciling this account; its UID diff removes
+		// the deleted rows. Do not emit folder:synced early while that sync owns
+		// the progress bar.
+		log.Debug().Str("accountID", accountID).Msg("IDLE expunge reconcile skipped - sync already in progress")
+		return
+	}
+
+	// Emit folder:synced to clear any progress state and reload the message list.
 	wailsRuntime.EventsEmit(a.ctx, "folder:synced", map[string]interface{}{
 		"accountId": accountID,
 		"folderId":  folderID,
 	})
-
-	if errors.Is(syncErr, sync.ErrSyncBusy) {
-		// A sync is already reconciling this account; its UID diff removes
-		// the deleted rows. The trailing countsChanged/refresh below would
-		// read pre-delete counts, so skip them — that sync republishes when
-		// it finishes.
-		log.Debug().Str("accountID", accountID).Msg("IDLE expunge reconcile skipped - sync already in progress")
-		return
-	}
 
 	if syncErr != nil {
 		log.Warn().Err(syncErr).Str("accountID", accountID).Msg("IDLE expunge reconcile failed")
@@ -1074,9 +1133,13 @@ func (a *App) isSessionLocked() bool {
 // implement the Unity LauncherEntry protocol, and if there is no session bus, or
 // the name is taken, the app must still start.
 func (a *App) startLauncherBadge() {
+	a.launcherBadgeMu.Lock()
 	if a.launcherBadge != nil {
+		a.launcherBadgeMu.Unlock()
 		return
 	}
+	a.launcherBadgeMu.Unlock()
+
 	log := logging.WithComponent("app.badge")
 	// Must match the installed desktop file's id, including the ".desktop"
 	// suffix: the shells match the badge against Shell.App.get_id(), which keeps
@@ -1087,7 +1150,16 @@ func (a *App) startLauncherBadge() {
 		log.Debug().Err(err).Msg("Shell badge unavailable; continuing without it")
 		return
 	}
-	a.launcherBadge = badge
+	a.launcherBadgeMu.Lock()
+	if a.launcherBadge == nil {
+		a.launcherBadge = badge
+		badge = nil
+	}
+	a.launcherBadgeMu.Unlock()
+	if badge != nil {
+		badge.Stop()
+		return
+	}
 	a.refreshUnreadIndicators()
 }
 
@@ -1105,16 +1177,22 @@ func (a *App) refreshUnreadIndicators() {
 		return
 	}
 	tray.SetCount(count)
-	if a.launcherBadge != nil {
-		a.launcherBadge.SetCount(count)
+	a.launcherBadgeMu.Lock()
+	badge := a.launcherBadge
+	a.launcherBadgeMu.Unlock()
+	if badge != nil {
+		badge.SetCount(count)
 	}
 }
 
 // stopLauncherBadge releases the D-Bus objects.
 func (a *App) stopLauncherBadge() {
-	if a.launcherBadge == nil {
+	a.launcherBadgeMu.Lock()
+	badge := a.launcherBadge
+	a.launcherBadge = nil
+	a.launcherBadgeMu.Unlock()
+	if badge == nil {
 		return
 	}
-	a.launcherBadge.Stop()
-	a.launcherBadge = nil
+	badge.Stop()
 }

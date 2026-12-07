@@ -146,11 +146,22 @@ func (c *ComposerApp) Startup(ctx context.Context) {
 	}
 	c.paths = paths
 
+	// Connect to main window's IPC server BEFORE opening the database/stores so
+	// an invalid or standalone --compose invocation fails immediately rather than
+	// leaving an orphan process accessing the shared DB.
+	if err := c.connectIPC(ctx); err != nil {
+		log.Error().Err(err).Msg("Failed to connect to IPC server")
+		platform.ShowDialog(platform.DialogIconError, "Hsx2Mail Composer", fmt.Sprintf("Composer windows must be launched from the running Hsx2Mail application.\n\nDetails: %v", err))
+		os.Exit(1)
+	}
+
 	// Open database (shared with main window)
 	db, err := database.Open(paths.DatabasePath())
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to open database")
 	}
+	// Detached composer needs only a tiny DB pool alongside the main window.
+	db.SetPoolLimits(2, 1)
 	// A detached composer can be started before the main window has ever run
 	// (e.g. `hsx2mail --compose` straight after an upgrade). Migrate is
 	// idempotent and gated on the app's own migrations table, so running it
@@ -245,12 +256,7 @@ func (c *ComposerApp) Startup(ctx context.Context) {
 		draftOps:       &c.draftOps,
 	}
 
-	// Connect to main window's IPC server
-	if err := c.connectIPC(ctx); err != nil {
-		log.Error().Err(err).Msg("Failed to connect to IPC server")
-		// Continue anyway - composer can still work offline
-	}
-
+	// Check if account exists before loading initial data
 	// Load initial data based on mode
 	if err := c.loadInitialData(); err != nil {
 		log.Error().Err(err).Msg("Failed to load initial data")
@@ -291,11 +297,36 @@ func (c *ComposerApp) Shutdown(ctx context.Context) {
 func (c *ComposerApp) connectIPC(ctx context.Context) error {
 	log := logging.WithComponent("composer.ipc")
 
-	// Read token from stdin (passed by parent process)
-	tokenBytes, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		return fmt.Errorf("failed to read token from stdin: %w", err)
+	// Guard against interactive TTY stdin so `hsx2mail --compose` run manually
+	// never hangs invisibly waiting for EOF.
+	if stat, err := os.Stdin.Stat(); err == nil && (stat.Mode()&os.ModeCharDevice) != 0 {
+		return fmt.Errorf("IPC token must be piped via stdin")
 	}
+
+	// Read token from stdin (passed by parent process) with a bounded timeout
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	readCh := make(chan readResult, 1)
+	go func() {
+		b, rerr := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+		readCh <- readResult{data: b, err: rerr}
+	}()
+
+	var tokenBytes []byte
+	select {
+	case res := <-readCh:
+		if res.err != nil {
+			return fmt.Errorf("failed to read token from stdin: %w", res.err)
+		}
+		tokenBytes = res.data
+	case <-time.After(3 * time.Second):
+		return fmt.Errorf("timed out reading IPC token from stdin")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
 	c.ipcToken = strings.TrimSpace(string(tokenBytes))
 
 	if c.ipcToken == "" {
@@ -595,6 +626,9 @@ func (c *ComposerApp) PrepareReply() (*smtp.ComposeMessage, error) {
 		if err != nil {
 			return nil, err
 		}
+		if acc == nil {
+			return nil, fmt.Errorf("account %s not found", c.config.AccountID)
+		}
 		identities, _ := c.accountStore.GetIdentities(c.config.AccountID)
 
 		var fromIdentity *account.Identity
@@ -747,8 +781,22 @@ func (c *ComposerApp) SaveDraft(accountID string, msg smtp.ComposeMessage, exist
 	// Keep c.currentDraft in sync
 	c.currentDraft = localDraft
 
-	// Cancel any previous in-flight sync before starting a new one
-	c.cancelDraftSync()
+	// Cancel previous in-flight sync and wait briefly for it to release before
+	// launching the next sync so IMAP UID/delete sequencing never overlaps.
+	c.draftSyncMu.Lock()
+	if c.draftSyncCancel != nil {
+		c.draftSyncCancel()
+	}
+	prevDone := c.draftSyncDone
+	c.draftSyncMu.Unlock()
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	draftCopy := *localDraft
 
 	// Sync to IMAP in background with cancellation support
 	ctx, cancel := context.WithCancel(c.ctx)
@@ -758,7 +806,7 @@ func (c *ComposerApp) SaveDraft(accountID string, msg smtp.ComposeMessage, exist
 	c.draftSyncDone = done
 	c.draftSyncMu.Unlock()
 
-	go func() {
+	go func(d draft.Draft) {
 		defer recoverPanic("composer", "sync draft to IMAP")
 		defer close(done)
 		defer func() {
@@ -769,8 +817,8 @@ func (c *ComposerApp) SaveDraft(accountID string, msg smtp.ComposeMessage, exist
 			}
 			c.draftSyncMu.Unlock()
 		}()
-		c.syncDraftToIMAP(ctx, localDraft, msg)
-	}()
+		c.syncDraftToIMAP(ctx, &d, msg)
+	}(draftCopy)
 
 	log.Info().Str("draftID", localDraft.ID).Bool("encrypted", enc.encrypted).Bool("pgpEncrypted", enc.pgpEncrypted).Msg("Draft saved")
 	return localDraft, nil

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/beheoxinh/hsx2mail/internal/logging"
@@ -45,6 +46,7 @@ type UserInfo struct {
 
 // Manager handles OAuth2 authorization flows
 type Manager struct {
+	mu             sync.Mutex
 	log            zerolog.Logger
 	activeSession  *AuthSession
 	callbackServer *CallbackServer
@@ -137,14 +139,18 @@ func (m *Manager) startAuthFlowInternal(ctx context.Context, providerName string
 		return "", fmt.Errorf("failed to generate state: %w", err)
 	}
 
-	// Start callback server
-	m.callbackServer = NewCallbackServer()
-	port, err := m.callbackServer.Start(ctx)
+	// Create callback server and session under lock
+	srv := NewCallbackServer()
+	port, err := srv.Start(ctx)
 	if err != nil {
 		return "", fmt.Errorf("failed to start callback server: %w", err)
 	}
 
-	// Create session
+	m.mu.Lock()
+	if m.callbackServer != nil {
+		m.callbackServer.Stop()
+	}
+	m.callbackServer = srv
 	m.activeSession = &AuthSession{
 		Provider:       providerName,
 		State:          state,
@@ -153,6 +159,7 @@ func (m *Manager) startAuthFlowInternal(ctx context.Context, providerName string
 		CreatedAt:      time.Now(),
 		ProviderConfig: customConfig,
 	}
+	m.mu.Unlock()
 
 	// Build authorization URL
 	authURL := buildAuthURL(provider, state, challenge, port)
@@ -168,11 +175,14 @@ func (m *Manager) startAuthFlowInternal(ctx context.Context, providerName string
 // WaitForCallback waits for the OAuth callback and exchanges the code for tokens
 // Returns the tokens and user email on success
 func (m *Manager) WaitForCallback(ctx context.Context) (*TokenResponse, string, error) {
-	if m.activeSession == nil || m.callbackServer == nil {
+	m.mu.Lock()
+	session := m.activeSession
+	srv := m.callbackServer
+	m.mu.Unlock()
+
+	if session == nil || srv == nil {
 		return nil, "", fmt.Errorf("no active OAuth session")
 	}
-
-	session := m.activeSession
 
 	// Use custom provider config if available, otherwise look up by name
 	var provider ProviderConfig
@@ -187,7 +197,7 @@ func (m *Manager) WaitForCallback(ctx context.Context) (*TokenResponse, string, 
 	}
 
 	// Wait for callback
-	result, err := m.callbackServer.WaitForCallback(ctx)
+	result, err := srv.WaitForCallback(ctx)
 	if err != nil {
 		return nil, "", fmt.Errorf("callback failed: %w", err)
 	}
@@ -203,20 +213,24 @@ func (m *Manager) WaitForCallback(ctx context.Context) (*TokenResponse, string, 
 	}
 
 	// Exchange code for tokens
-	tokens, err := m.exchangeCode(provider, result.Code, session.CodeVerifier, session.RedirectPort)
+	tokens, err := m.exchangeCode(ctx, provider, result.Code, session.CodeVerifier, session.RedirectPort)
 	if err != nil {
 		return nil, "", fmt.Errorf("token exchange failed: %w", err)
 	}
 
 	// Get user email
-	email, err := m.getUserEmail(provider, tokens)
+	email, err := m.getUserEmail(ctx, provider, tokens)
 	if err != nil {
 		m.log.Warn().Err(err).Msg("Failed to get user email from tokens")
 		email = "" // Non-fatal, will need to be provided by user
 	}
 
 	// Clear session
-	m.activeSession = nil
+	m.mu.Lock()
+	if m.activeSession == session {
+		m.activeSession = nil
+	}
+	m.mu.Unlock()
 
 	m.log.Info().
 		Str("provider", session.Provider).
@@ -228,11 +242,15 @@ func (m *Manager) WaitForCallback(ctx context.Context) (*TokenResponse, string, 
 
 // CancelAuthFlow cancels any active OAuth flow
 func (m *Manager) CancelAuthFlow() {
-	if m.callbackServer != nil {
-		m.callbackServer.Stop()
-		m.callbackServer = nil
-	}
+	m.mu.Lock()
+	srv := m.callbackServer
+	m.callbackServer = nil
 	m.activeSession = nil
+	m.mu.Unlock()
+
+	if srv != nil {
+		srv.Stop()
+	}
 }
 
 // RefreshToken uses a refresh token to obtain a new access token. Provider is
@@ -262,7 +280,9 @@ func (m *Manager) RefreshTokenWithProvider(provider ProviderConfig, refreshToken
 		data.Set("client_secret", provider.ClientSecret)
 	}
 
-	req, err := http.NewRequest("POST", provider.TokenURL, strings.NewReader(data.Encode()))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", provider.TokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -314,11 +334,13 @@ func (m *Manager) RefreshTokenWithProvider(provider ProviderConfig, refreshToken
 
 // HasActiveSession returns true if there's an active OAuth session
 func (m *Manager) HasActiveSession() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.activeSession != nil
 }
 
 // exchangeCode exchanges an authorization code for tokens
-func (m *Manager) exchangeCode(provider ProviderConfig, code, codeVerifier string, port int) (*TokenResponse, error) {
+func (m *Manager) exchangeCode(ctx context.Context, provider ProviderConfig, code, codeVerifier string, port int) (*TokenResponse, error) {
 	redirectURI := fmt.Sprintf("http://localhost:%d/callback", port)
 
 	data := url.Values{
@@ -334,7 +356,7 @@ func (m *Manager) exchangeCode(provider ProviderConfig, code, codeVerifier strin
 		data.Set("client_secret", provider.ClientSecret)
 	}
 
-	req, err := http.NewRequest("POST", provider.TokenURL, strings.NewReader(data.Encode()))
+	req, err := http.NewRequestWithContext(ctx, "POST", provider.TokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -369,7 +391,7 @@ func (m *Manager) exchangeCode(provider ProviderConfig, code, codeVerifier strin
 }
 
 // getUserEmail extracts the user's email from ID token or calls userinfo endpoint
-func (m *Manager) getUserEmail(provider ProviderConfig, tokens *TokenResponse) (string, error) {
+func (m *Manager) getUserEmail(ctx context.Context, provider ProviderConfig, tokens *TokenResponse) (string, error) {
 	// Try to extract from ID token first (if present)
 	if tokens.IDToken != "" {
 		email, err := extractEmailFromIDToken(tokens.IDToken)
@@ -392,7 +414,7 @@ func (m *Manager) getUserEmail(provider ProviderConfig, tokens *TokenResponse) (
 		return "", fmt.Errorf("userinfo not supported for provider: %s", provider.Name)
 	}
 
-	req, err := http.NewRequest("GET", userinfoURL, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", userinfoURL, nil)
 	if err != nil {
 		return "", err
 	}

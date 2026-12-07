@@ -209,24 +209,23 @@ func (e *Engine) syncMessageFlagsChangedSince(ctx context.Context, client *imapc
 
 	fetchCmd := client.Fetch(uidSet, fetchOptions)
 
-	// Same skip-unchanged rule as syncMessageFlags: the server can report a
-	// message here that we already hold correctly (our own optimistic update
-	// landed first, or a repeated sweep), and writing it again is pure cost.
-	localFlags, err := e.messageStore.GetUIDFlags(folderID)
-	if err != nil {
-		return 0, fmt.Errorf("failed to load local flags: %w", err)
+	type changedFlagItem struct {
+		uid                                                         uint32
+		isRead, isStarred, isAnswered, isForwarded, isDraft, isDeleted bool
 	}
-
-	var flagUpdates []message.FlagUpdate
+	var serverItems []changedFlagItem
 	for {
+		if ctx.Err() != nil {
+			_ = fetchCmd.Close()
+			return 0, ctx.Err()
+		}
+
 		msg := fetchCmd.Next()
 		if msg == nil {
 			break
 		}
 
-		var fetchedUID uint32
-		var isRead, isStarred, isAnswered, isForwarded, isDraft, isDeleted bool
-
+		var itemRow changedFlagItem
 		for {
 			item := msg.Next()
 			if item == nil {
@@ -234,42 +233,60 @@ func (e *Engine) syncMessageFlagsChangedSince(ctx context.Context, client *imapc
 			}
 			switch data := item.(type) {
 			case imapclient.FetchItemDataUID:
-				fetchedUID = uint32(data.UID)
+				itemRow.uid = uint32(data.UID)
 			case imapclient.FetchItemDataFlags:
 				for _, flag := range data.Flags {
 					switch flag {
 					case imap.FlagSeen:
-						isRead = true
+						itemRow.isRead = true
 					case imap.FlagFlagged:
-						isStarred = true
+						itemRow.isStarred = true
 					case imap.FlagAnswered:
-						isAnswered = true
+						itemRow.isAnswered = true
 					case imap.FlagDraft:
-						isDraft = true
+						itemRow.isDraft = true
 					case imap.FlagDeleted:
-						isDeleted = true
+						itemRow.isDeleted = true
 					case "$Forwarded", "\\Forwarded":
-						isForwarded = true
+						itemRow.isForwarded = true
 					}
 				}
 			}
 		}
 
-		if fetchedUID > 0 && flagsChanged(localFlags[fetchedUID], isRead, isStarred, isAnswered, isForwarded, isDraft, isDeleted) {
-			flagUpdates = append(flagUpdates, message.FlagUpdate{
-				UID:         fetchedUID,
-				IsRead:      isRead,
-				IsStarred:   isStarred,
-				IsAnswered:  isAnswered,
-				IsForwarded: isForwarded,
-				IsDraft:     isDraft,
-				IsDeleted:   isDeleted,
-			})
+		if itemRow.uid > 0 {
+			serverItems = append(serverItems, itemRow)
 		}
 	}
 
 	if err := fetchCmd.Close(); err != nil {
 		return 0, fmt.Errorf("failed to fetch changed flags: %w", err)
+	}
+
+	if len(serverItems) == 0 {
+		return 0, nil
+	}
+
+	// Same skip-unchanged rule as syncMessageFlags: load local flags only when
+	// the server actually reported CHANGEDSINCE entries.
+	localFlags, err := e.messageStore.GetUIDFlags(folderID)
+	if err != nil {
+		return 0, fmt.Errorf("failed to load local flags: %w", err)
+	}
+
+	var flagUpdates []message.FlagUpdate
+	for _, it := range serverItems {
+		if flagsChanged(localFlags[it.uid], it.isRead, it.isStarred, it.isAnswered, it.isForwarded, it.isDraft, it.isDeleted) {
+			flagUpdates = append(flagUpdates, message.FlagUpdate{
+				UID:         it.uid,
+				IsRead:      it.isRead,
+				IsStarred:   it.isStarred,
+				IsAnswered:  it.isAnswered,
+				IsForwarded: it.isForwarded,
+				IsDraft:     it.isDraft,
+				IsDeleted:   it.isDeleted,
+			})
+		}
 	}
 
 	if len(flagUpdates) > 0 {

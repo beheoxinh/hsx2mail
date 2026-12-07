@@ -3,6 +3,7 @@ package auth
 import (
 	"fmt"
 	"net/http"
+	"time"
 
 	coreapi "github.com/beheoxinh/hsx2mail/internal/core/api/v1"
 	"github.com/beheoxinh/hsx2mail/internal/credentials"
@@ -85,6 +86,7 @@ func (b *Broker) HTTPClient(accountID string, scopes []coreapi.AuthScope) (*http
 	}
 
 	return &http.Client{
+		Timeout: 60 * time.Second,
 		Transport: &bearerRefreshTransport{
 			base:           b.baseTransport,
 			credStore:      b.credStore,
@@ -142,6 +144,7 @@ func (b *Broker) HTTPClientForExtension(
 			return nil, fmt.Errorf("auth broker: check tokens: %w", terr)
 		}
 		return &http.Client{
+			Timeout: 60 * time.Second,
 			Transport: &bearerRefreshTransport{
 				base:           b.baseTransport,
 				credStore:      b.credStore,
@@ -214,6 +217,7 @@ func (b *Broker) HTTPClientForExtension(
 	}
 
 	return &http.Client{
+		Timeout: 60 * time.Second,
 		Transport: &bearerRefreshTransport{
 			base:           b.baseTransport,
 			credStore:      b.credStore,

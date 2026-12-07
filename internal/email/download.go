@@ -29,6 +29,77 @@ func NewAttachmentDownloader(attachmentsDir string) *AttachmentDownloader {
 	}
 }
 
+// ExtractAllAttachments extracts all attachment payloads keyed by filename in a
+// single MIME parse pass (used by SaveAllAttachments).
+func (d *AttachmentDownloader) ExtractAllAttachments(raw []byte) (map[string][]byte, error) {
+	entity, err := gomessage.Read(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse message: %w", err)
+	}
+
+	out := make(map[string][]byte)
+	if mr := entity.MultipartReader(); mr != nil {
+		d.collectAttachmentsInMultipart(mr, out)
+		return out, nil
+	}
+
+	if fn := getFilename(entity); fn != "" {
+		content, err := io.ReadAll(entity.Body)
+		if err == nil {
+			transferEncoding := strings.ToLower(entity.Header.Get("Content-Transfer-Encoding"))
+			out[fn] = decodeContent(content, transferEncoding)
+		}
+	}
+	return out, nil
+}
+
+func (d *AttachmentDownloader) collectAttachmentsInMultipart(mr gomessage.MultipartReader, out map[string][]byte) {
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			continue
+		}
+		if nestedMr := part.MultipartReader(); nestedMr != nil {
+			d.collectAttachmentsInMultipart(nestedMr, out)
+			continue
+		}
+
+		contentType, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
+		disposition, dispParams, _ := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+		if contentType == "application/ms-tnef" ||
+			(disposition == "attachment" && strings.EqualFold(dispParams["filename"], "winmail.dat")) {
+			raw, err := io.ReadAll(part.Body)
+			if err != nil {
+				continue
+			}
+			inners := DecodeTNEFAttachments(raw)
+			if len(inners) > 0 {
+				for _, inner := range inners {
+					if inner.Filename != "" {
+						out[inner.Filename] = inner.Content
+					}
+				}
+			} else {
+				out["winmail.dat"] = raw
+			}
+			continue
+		}
+
+		fn := getFilename(part)
+		if fn != "" {
+			content, err := io.ReadAll(part.Body)
+			if err != nil {
+				continue
+			}
+			transferEncoding := strings.ToLower(part.Header.Get("Content-Transfer-Encoding"))
+			out[fn] = decodeContent(content, transferEncoding)
+		}
+	}
+}
+
 // ExtractAttachmentContent extracts the content of a specific attachment from raw email bytes
 func (d *AttachmentDownloader) ExtractAttachmentContent(raw []byte, targetFilename string) ([]byte, error) {
 	reader := bytes.NewReader(raw)
@@ -267,7 +338,13 @@ func (d *AttachmentDownloader) SaveAttachment(att *message.Attachment, content [
 	} else {
 		// Save to default attachments directory
 		// Create subdirectory based on message ID for organization
-		subDir := filepath.Join(d.attachmentsDir, att.MessageID[:8])
+		prefix := att.MessageID
+		if len(prefix) > 8 {
+			prefix = prefix[:8]
+		} else if prefix == "" {
+			prefix = "unknown"
+		}
+		subDir := filepath.Join(d.attachmentsDir, prefix)
 		if err := os.MkdirAll(subDir, 0700); err != nil {
 			return "", fmt.Errorf("failed to create attachment directory: %w", err)
 		}

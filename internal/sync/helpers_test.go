@@ -58,3 +58,24 @@ func TestStripHTMLTags_Empty(t *testing.T) {
 		t.Errorf("stripHTMLTags('') = %q, want empty string", result)
 	}
 }
+
+func TestExtractPlainTextFallback_CRLFAndLF(t *testing.T) {
+	e := &Engine{}
+
+	// LF separator (\n\n) must advance by 2 bytes, preserving "Hi" at start of body.
+	if got := e.extractPlainTextFallback([]byte("Subject: Test\n\nHi there")); got != "Hi there" {
+		t.Errorf("LF fallback = %q, want %q", got, "Hi there")
+	}
+	// CRLF separator (\r\n\r\n) must advance by 4 bytes.
+	if got := e.extractPlainTextFallback([]byte("Subject: Test\r\n\r\nHello world")); got != "Hello world" {
+		t.Errorf("CRLF fallback = %q, want %q", got, "Hello world")
+	}
+	// Trailing \n\n with empty body must return "" without slice panic.
+	if got := e.extractPlainTextFallback([]byte("Subject: Empty\n\n")); got != "" {
+		t.Errorf("empty LF body = %q, want empty", got)
+	}
+	// No separator returns "".
+	if got := e.extractPlainTextFallback([]byte("NoSeparatorHeaderOnly")); got != "" {
+		t.Errorf("no separator = %q, want empty", got)
+	}
+}

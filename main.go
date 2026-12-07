@@ -60,7 +60,7 @@ func main() {
 		platform.AttachConsole()
 	}
 
-	// Check for mailto: URL in non-flag arguments
+	// Check for mailto: URL in non-flag arguments or --mailto flag
 	var mailtoData *app.MailtoData
 	var rawMailtoArg string
 	args := flag.Args()
@@ -70,6 +70,10 @@ func main() {
 			rawMailtoArg = arg
 			break
 		}
+	}
+	if rawMailtoArg == "" && *mailtoFlag != "" && strings.HasPrefix(strings.ToLower(*mailtoFlag), "mailto:") {
+		mailtoData = app.ParseMailtoURL(*mailtoFlag)
+		rawMailtoArg = *mailtoFlag
 	}
 
 	if *composeMode {
@@ -87,13 +91,18 @@ func runMainMode(mailtoData *app.MailtoData, rawMailtoArg string) {
 		activateMsg = rawMailtoArg
 	}
 
-	// Single-instance detection: if another instance is running, activate it and exit
+	// Single-instance detection: if another instance is running, activate it and exit.
+	// Always fail closed: if locking fails or an existing instance cannot be reached,
+	// never launch a second instance against the shared database.
 	lock := platform.NewSingleInstanceLock()
 	locked, err := lock.TryLock(activateMsg)
-	if err != nil {
-		println("Warning: single-instance check failed:", err.Error())
-	}
 	if !locked {
+		if err != nil {
+			msg := fmt.Sprintf("Hsx2Mail cannot start because another instance is running or the instance lock could not be acquired.\n\nDetails: %v", err)
+			println("Error:", msg)
+			platform.ShowDialog(platform.DialogIconError, "Hsx2Mail", msg)
+			os.Exit(1)
+		}
 		// Existing instance was activated
 		return
 	}

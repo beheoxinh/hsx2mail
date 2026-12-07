@@ -146,18 +146,18 @@ func (e *Engine) IMAPSearch(ctx context.Context, accountID, folderID, query stri
 		uids = uids[:limit]
 	}
 
-	// Check which UIDs exist locally and collect non-local ones
+	// Batch-check which UIDs exist locally without loading full message bodies
+	localByUID, err := e.messageStore.GetHeadersByUIDs(folderID, uids)
+	if err != nil {
+		e.log.Warn().Err(err).Msg("Failed to batch check local messages")
+		localByUID = map[uint32]*message.Message{}
+	}
+
 	var results []*IMAPSearchResult
 	var nonLocalUIDs []uint32
 
 	for _, uid := range uids {
-		localMsg, err := e.messageStore.GetByUID(folderID, uid)
-		if err != nil {
-			e.log.Warn().Err(err).Uint32("uid", uid).Msg("Failed to check local message")
-			nonLocalUIDs = append(nonLocalUIDs, uid)
-			continue
-		}
-		if localMsg != nil {
+		if localMsg := localByUID[uid]; localMsg != nil {
 			results = append(results, &IMAPSearchResult{
 				UID:            uid,
 				MessageID:      localMsg.ID,

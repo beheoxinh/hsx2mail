@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,8 +13,14 @@ import (
 
 // Store manages PGP keys in the database
 type Store struct {
-	db  *sql.DB
-	log zerolog.Logger
+	db      *sql.DB
+	log     zerolog.Logger
+	version atomic.Uint64
+}
+
+// Version returns a monotonically increasing counter bumped whenever keys change.
+func (s *Store) Version() uint64 {
+	return s.version.Load()
 }
 
 // NewStore creates a new PGP key store
@@ -42,6 +49,9 @@ func (s *Store) SaveKey(key *Key, publicKeyArmored string) error {
 		key.Algorithm, key.KeySize, key.CreatedAtKey, key.ExpiresAtKey,
 		publicKeyArmored, key.IsDefault, time.Now(),
 	)
+	if err == nil {
+		s.version.Add(1)
+	}
 	return err
 }
 
@@ -119,6 +129,9 @@ func (s *Store) ListKeys(accountID string) ([]*Key, error) {
 // DeleteKey removes a PGP key by ID
 func (s *Store) DeleteKey(id string) error {
 	_, err := s.db.Exec("DELETE FROM pgp_keys WHERE id = ?", id)
+	if err == nil {
+		s.version.Add(1)
+	}
 	return err
 }
 
@@ -246,6 +259,9 @@ func (s *Store) CacheSenderKey(email, armoredPublicKey, source string) error {
 		meta.Algorithm, meta.KeySize, meta.CreatedAtKey, meta.ExpiresAtKey,
 		armoredPublicKey, source, now, now,
 	)
+	if err == nil {
+		s.version.Add(1)
+	}
 	return err
 }
 
@@ -254,7 +270,7 @@ func (s *Store) GetSenderKeys(email string) ([]*SenderKey, error) {
 	rows, err := s.db.Query(`
 		SELECT id, email, key_id, fingerprint, user_id, algorithm, key_size,
 			created_at_key, expires_at_key, source, collected_at, last_seen_at
-		FROM pgp_sender_keys WHERE email = ?
+		FROM pgp_sender_keys WHERE LOWER(email) = LOWER(?)
 		ORDER BY last_seen_at DESC`, email,
 	)
 	if err != nil {
@@ -310,6 +326,9 @@ func (s *Store) scanSenderKeys(rows *sql.Rows) ([]*SenderKey, error) {
 // DeleteSenderKey removes a cached sender key
 func (s *Store) DeleteSenderKey(id string) error {
 	_, err := s.db.Exec("DELETE FROM pgp_sender_keys WHERE id = ?", id)
+	if err == nil {
+		s.version.Add(1)
+	}
 	return err
 }
 
@@ -320,6 +339,24 @@ func (s *Store) GetSenderKeyArmored(id string) (string, error) {
 	return armored, err
 }
 
+// GetAllSenderKeyArmoreds returns all cached sender armored public keys in one query.
+func (s *Store) GetAllSenderKeyArmoreds() ([]string, error) {
+	rows, err := s.db.Query("SELECT public_key_armored FROM pgp_sender_keys ORDER BY last_seen_at DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var armoreds []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, err
+		}
+		armoreds = append(armoreds, a)
+	}
+	return armoreds, rows.Err()
+}
+
 // GetSenderKeyArmoreds returns armored public keys for multiple email addresses (batch lookup for encryption).
 // Returns a map of email -> armoredPublicKey for emails that have a valid (non-expired) key.
 func (s *Store) GetSenderKeyArmoreds(emails []string) (map[string]string, error) {
@@ -328,21 +365,62 @@ func (s *Store) GetSenderKeyArmoreds(emails []string) (map[string]string, error)
 		return result, nil
 	}
 
+	// Preserve caller's original key casing via lowercase mapping.
+	lowerToCallers := make(map[string][]string, len(emails))
+	uniqueLowers := make([]string, 0, len(emails))
+	for _, e := range emails {
+		l := strings.ToLower(strings.TrimSpace(e))
+		if l == "" {
+			continue
+		}
+		if _, seen := lowerToCallers[l]; !seen {
+			uniqueLowers = append(uniqueLowers, l)
+		}
+		lowerToCallers[l] = append(lowerToCallers[l], e)
+	}
+	if len(uniqueLowers) == 0 {
+		return result, nil
+	}
+
 	now := time.Now()
-	for _, email := range emails {
-		var armored string
-		var expiresAtKey sql.NullTime
-		err := s.db.QueryRow(`
-			SELECT public_key_armored, expires_at_key FROM pgp_sender_keys
-			WHERE email = ? ORDER BY last_seen_at DESC LIMIT 1`, email,
-		).Scan(&armored, &expiresAtKey)
+	const chunkSize = 400
+	for start := 0; start < len(uniqueLowers); start += chunkSize {
+		end := start + chunkSize
+		if end > len(uniqueLowers) {
+			end = len(uniqueLowers)
+		}
+		batch := uniqueLowers[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, l := range batch {
+			placeholders[i] = "?"
+			args[i] = l
+		}
+		q := fmt.Sprintf(`
+			SELECT LOWER(email), public_key_armored, expires_at_key
+			FROM pgp_sender_keys
+			WHERE LOWER(email) IN (%s)
+			ORDER BY last_seen_at DESC`, strings.Join(placeholders, ","))
+		rows, err := s.db.Query(q, args...)
 		if err != nil {
 			continue
 		}
-		if expiresAtKey.Valid && now.After(expiresAtKey.Time) {
-			continue // Skip expired keys
+		for rows.Next() {
+			var emailLower, armored string
+			var expiresAtKey sql.NullTime
+			if err := rows.Scan(&emailLower, &armored, &expiresAtKey); err != nil {
+				continue
+			}
+			if expiresAtKey.Valid && now.After(expiresAtKey.Time) {
+				continue
+			}
+			for _, orig := range lowerToCallers[emailLower] {
+				if _, exists := result[orig]; !exists {
+					result[orig] = armored
+				}
+			}
 		}
-		result[email] = armored
+		rows.Close()
 	}
 
 	return result, nil

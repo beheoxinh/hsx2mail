@@ -14,9 +14,13 @@ import { EventsOn } from '../../../wailsjs/runtime/runtime'
 
 type Photo = { data: string; mediaType: string }
 
-// Reactive cache: reassigned on each merge so row reads re-render when photos
-// arrive. `null` = looked up, no inline photo. Missing key = not yet fetched.
-let cache = $state<Record<string, Photo | null>>({})
+const MAX_CACHE_ENTRIES = 500
+
+// Bounded LRU cache (insertion/access ordered Map) + version counter so row
+// reads re-render without cloning a multi-hundred entry object on every batch.
+// `null` = looked up, no inline photo. Missing key = not yet fetched.
+const cache = new Map<string, Photo | null>()
+let cacheVersion = $state(0)
 
 // Non-reactive dedupe set of emails with a fetch in flight.
 const inflight = new Set<string>()
@@ -24,6 +28,16 @@ const inflight = new Set<string>()
 // The most recent batch the message list asked for — re-fetched on invalidate
 // so newly-synced photos appear without an app restart.
 let lastEmails: string[] = []
+
+function cacheSet(key: string, value: Photo | null): void {
+  if (cache.has(key)) {
+    cache.delete(key)
+  } else if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(key, value)
+}
 
 // Subscribe to `contacts:changed` exactly once (lazily, on first use). The host
 // fires it after any contact source sync (CardDAV/Google/MS background, post-add,
@@ -40,11 +54,12 @@ function norm(email: string): string {
   return email.trim().toLowerCase()
 }
 
-// Clear the session cache and re-fetch the last-requested emails. Repopulating
-// `cache` reassigns it, so the reactive reads in message rows re-render.
+// Clear the session cache and re-fetch the last-requested emails. Bumping
+// `cacheVersion` triggers reactive reads in message rows to re-render.
 function invalidate(): void {
-  cache = {}
+  cache.clear()
   inflight.clear()
+  cacheVersion++
   if (lastEmails.length) void ensure(lastEmails)
 }
 
@@ -57,7 +72,7 @@ async function ensure(emails: string[]): Promise<void> {
     const e = norm(raw)
     if (!e || seen.has(e)) continue
     seen.add(e)
-    if (e in cache || inflight.has(e)) continue
+    if (cache.has(e) || inflight.has(e)) continue
     missing.push(e)
   }
   if (missing.length === 0) return
@@ -67,12 +82,11 @@ async function ensure(emails: string[]): Promise<void> {
     const results = (await GetContactPhotos(missing)) || []
     // Seed every requested email as a miss, then overwrite the ones that
     // returned a photo — so misses are cached and won't be re-queried.
-    const updates: Record<string, Photo | null> = {}
-    for (const e of missing) updates[e] = null
+    for (const e of missing) cacheSet(e, null)
     for (const r of results) {
-      if (r?.email) updates[norm(r.email)] = { data: r.data, mediaType: r.mediaType }
+      if (r?.email) cacheSet(norm(r.email), { data: r.data, mediaType: r.mediaType })
     }
-    cache = { ...cache, ...updates }
+    cacheVersion++
   } catch (err) {
     console.error('Failed to fetch contact photos:', err)
   } finally {
@@ -81,7 +95,15 @@ async function ensure(emails: string[]): Promise<void> {
 }
 
 function get(email: string): Photo | undefined {
-  return cache[norm(email)] ?? undefined
+  void cacheVersion
+  const key = norm(email)
+  const val = cache.get(key)
+  if (val !== undefined) {
+    // Touch LRU order without mutating reactive version state
+    cache.delete(key)
+    cache.set(key, val)
+  }
+  return val ?? undefined
 }
 
 export const contactPhotos = { ensure, get, invalidate }

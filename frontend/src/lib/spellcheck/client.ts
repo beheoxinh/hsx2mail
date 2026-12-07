@@ -15,6 +15,7 @@ class SpellcheckClient {
   private ready = false
   private readyCbs = new Set<() => void>()
   private lastReadyLog = ''
+  private lastLangsSig = ''
 
   private ensureWorker(): Worker {
     if (!this.worker) {
@@ -61,9 +62,15 @@ class SpellcheckClient {
   setLanguages(appLocales: string[]): void {
     const dicts = [...new Set(appLocales.map(appLocaleToDict).filter((d): d is string => d !== null))]
     if (dicts.length === 0) {
+      this.lastLangsSig = ''
       this.destroy()
       return
     }
+    const sig = [...dicts].sort().join(',')
+    if (sig === this.lastLangsSig && this.worker) {
+      return
+    }
+    this.lastLangsSig = sig
     this.ready = false
     this.ensureWorker().postMessage({ type: 'setLanguages', locales: dicts })
   }
@@ -110,6 +117,7 @@ class SpellcheckClient {
     this.worker?.terminate()
     this.worker = null
     this.ready = false
+    this.lastLangsSig = ''
     this.pending.clear()
   }
 }

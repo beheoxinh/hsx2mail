@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	gosync "sync"
+	"time"
 
 	"github.com/beheoxinh/hsx2mail/internal/folder"
 	imapPkg "github.com/beheoxinh/hsx2mail/internal/imap"
@@ -18,23 +19,24 @@ type folderStatusResult struct {
 	err     error
 }
 
-// Concurrency limit for parallel STATUS fetches
-const folderStatusWorkers = 5
+// Concurrency limit for parallel STATUS fetches (<= MaxConnections-1 to leave pool room)
+const folderStatusWorkers = 2
 
 // SyncFolders synchronizes the folder list for an account
 func (e *Engine) SyncFolders(ctx context.Context, accountID string) error {
 	e.log.Debug().Str("account", accountID).Msg("Syncing folders")
 
-	// Get a connection from the pool for LIST
+	// Get a connection from the pool for LIST and release it before STATUS
+	// workers acquire connections from the same 3-connection pool.
 	conn, err := e.pool.GetConnection(ctx, accountID)
 	if err != nil {
 		return fmt.Errorf("failed to get connection: %w", err)
 	}
-	defer e.pool.Release(conn)
 
 	// List mailboxes from server
 	mailboxes, err := conn.Client().ListMailboxes()
 	if err != nil {
+		e.pool.Release(conn)
 		return fmt.Errorf("failed to list mailboxes: %w", err)
 	}
 
@@ -43,6 +45,7 @@ func (e *Engine) SyncFolders(ctx context.Context, accountID string) error {
 	if subErr != nil {
 		e.log.Debug().Err(subErr).Str("account", accountID).Msg("Failed to list subscribed mailboxes, subscription state will not be cached")
 	}
+	e.pool.Release(conn)
 
 	totalFolders := len(mailboxes)
 	if totalFolders == 0 {
@@ -107,14 +110,18 @@ func (e *Engine) SyncFolders(ctx context.Context, accountID string) error {
 	// Track which paths we've seen and process results
 	seenPaths := make(map[string]bool)
 	processed := 0
+	lastProgressEmit := time.Now()
 
 	for _, result := range results {
 		mb := result.mailbox
 		seenPaths[mb.Name] = true
 		processed++
 
-		// Emit progress
-		e.emitProgress(accountID, "", processed, totalFolders, "folders")
+		// Throttle progress emissions to avoid saturating the Wails IPC bridge on large folder trees
+		if processed == totalFolders || time.Since(lastProgressEmit) >= 100*time.Millisecond {
+			e.emitProgress(accountID, "", processed, totalFolders, "folders")
+			lastProgressEmit = time.Now()
+		}
 
 		// Convert IMAP folder type to our folder type
 		folderType := convertFolderType(mb.Type)
@@ -160,9 +167,10 @@ func (e *Engine) SyncFolders(ctx context.Context, accountID string) error {
 			}
 
 			if status != nil {
-				existing.UIDValidity = status.UIDValidity
+				// Do NOT overwrite UIDValidity or HighestModSeq on existing folders:
+				// SyncMessages/SyncFolderFlags rely on comparing the previously-synced
+				// UIDValidity and HighestModSeq against the server during message/flag sync.
 				existing.UIDNext = status.UIDNext
-				existing.HighestModSeq = status.HighestModSeq
 				existing.TotalCount = int(status.Messages)
 				existing.UnreadCount = int(status.Unseen)
 			}
@@ -285,44 +293,61 @@ func (e *Engine) persistAutoDetectedMappings(accountID string) {
 	e.log.Debug().Str("account", accountID).Msg("Auto-detected folder mappings persisted")
 }
 
-// fetchFolderStatusParallel fetches STATUS for multiple folders concurrently
+// fetchFolderStatusParallel fetches STATUS for multiple folders using a fixed
+// worker pool so large mailbox lists don't spawn unbounded goroutines.
 func (e *Engine) fetchFolderStatusParallel(ctx context.Context, accountID string, mailboxes []*imapPkg.Mailbox) []folderStatusResult {
 	results := make([]folderStatusResult, len(mailboxes))
+	if len(mailboxes) == 0 {
+		return results
+	}
 
-	// Use a semaphore to limit concurrency
-	sem := make(chan struct{}, folderStatusWorkers)
-	var wg gosync.WaitGroup
+	type statusJob struct {
+		idx     int
+		mailbox *imapPkg.Mailbox
+	}
 
+	jobs := make(chan statusJob, len(mailboxes))
 	for i, mb := range mailboxes {
+		jobs <- statusJob{idx: i, mailbox: mb}
+	}
+	close(jobs)
+
+	workers := folderStatusWorkers
+	if len(mailboxes) < workers {
+		workers = len(mailboxes)
+	}
+
+	var wg gosync.WaitGroup
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
-		go func(idx int, mailbox *imapPkg.Mailbox) {
+		go func() {
 			defer wg.Done()
+			for job := range jobs {
+				if ctx.Err() != nil {
+					results[job.idx] = folderStatusResult{mailbox: job.mailbox, err: ctx.Err()}
+					continue
+				}
 
-			// Acquire semaphore
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				results[idx] = folderStatusResult{mailbox: mailbox, err: ctx.Err()}
-				return
-			}
+				conn, err := e.pool.GetConnection(ctx, accountID)
+				if err != nil {
+					results[job.idx] = folderStatusResult{mailbox: job.mailbox, err: err}
+					continue
+				}
 
-			// Get a connection for this STATUS request
-			conn, err := e.pool.GetConnection(ctx, accountID)
-			if err != nil {
-				results[idx] = folderStatusResult{mailbox: mailbox, err: err}
-				return
-			}
-			defer e.pool.Release(conn)
+				status, err := conn.Client().GetMailboxStatus(ctx, job.mailbox.Name)
+				if ctx.Err() != nil {
+					e.pool.Discard(conn)
+				} else {
+					e.pool.Release(conn)
+				}
 
-			// Fetch STATUS
-			status, err := conn.Client().GetMailboxStatus(ctx, mailbox.Name)
-			results[idx] = folderStatusResult{
-				mailbox: mailbox,
-				status:  status,
-				err:     err,
+				results[job.idx] = folderStatusResult{
+					mailbox: job.mailbox,
+					status:  status,
+					err:     err,
+				}
 			}
-		}(i, mb)
+		}()
 	}
 
 	wg.Wait()

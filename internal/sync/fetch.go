@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -31,7 +32,6 @@ type ProcessedBody struct {
 	Snippet        string
 	HasAttachments bool
 	Attachments    []*message.Attachment  // Extracted during parsing (no re-parse needed)
-	RawBytes       []byte                 // For on-demand attachment content fetch
 	SMIMEResult    *smime.SignatureResult // S/MIME verification result
 	SMIMERawBody   []byte                 // Raw S/MIME body for on-view processing
 	SMIMEEncrypted bool                   // Whether the message is encrypted
@@ -63,6 +63,9 @@ func (e *Engine) FetchMessageBody(ctx context.Context, accountID, messageID stri
 	if err != nil {
 		return nil, fmt.Errorf("failed to get folder: %w", err)
 	}
+	if f == nil {
+		return nil, fmt.Errorf("folder not found: %s", folderID)
+	}
 
 	e.log.Debug().
 		Str("messageID", messageID).
@@ -75,7 +78,13 @@ func (e *Engine) FetchMessageBody(ctx context.Context, accountID, messageID stri
 	if err != nil {
 		return nil, fmt.Errorf("failed to get connection: %w", err)
 	}
-	defer e.pool.Release(conn)
+	defer func() {
+		if ctx.Err() != nil {
+			e.pool.Discard(conn)
+		} else {
+			e.pool.Release(conn)
+		}
+	}()
 
 	// Select the mailbox
 	_, err = conn.Client().SelectMailbox(ctx, f.Path)
@@ -181,6 +190,7 @@ func (e *Engine) fetchMessageBodiesBatch(ctx context.Context, client *imapclient
 		// Extract UID and body section from streamed message
 		var fetchedUID imap.UID
 		var rawBytes []byte
+		var readErr error
 		var gotBodySection bool
 		var reportedSize int64 // RFC822.SIZE; 0 if server didn't return it
 
@@ -203,11 +213,15 @@ func (e *Engine) fetchMessageBodiesBatch(ctx context.Context, client *imapclient
 				// Read body from literal reader with size limit to prevent memory exhaustion
 				if data.Literal != nil {
 					lr := io.LimitReader(data.Literal, maxMessageSize)
-					var err error
-					rawBytes, err = io.ReadAll(lr)
-					if err != nil {
+					var buf bytes.Buffer
+					if reportedSize > 0 && reportedSize < maxMessageSize {
+						buf.Grow(int(reportedSize))
+					}
+					_, readErr = io.Copy(&buf, lr)
+					rawBytes = buf.Bytes()
+					if readErr != nil {
 						e.log.Warn().
-							Err(err).
+							Err(readErr).
 							Uint32("uid", uint32(fetchedUID)).
 							Msg("Failed to read body literal, continuing with partial data")
 						// Keep whatever we got (may be partial)
@@ -247,9 +261,13 @@ func (e *Engine) fetchMessageBodiesBatch(ctx context.Context, client *imapclient
 		}
 
 		if len(rawBytes) == 0 {
-			e.log.Warn().Uint32("uid", uid).Str("messageID", messageID).Msg("Empty message body — deleting ghost message")
-			if delErr := e.messageStore.Delete(messageID); delErr != nil {
-				e.log.Warn().Err(delErr).Str("messageID", messageID).Msg("Failed to delete ghost message")
+			// Only delete a ghost row when the server definitively omitted BODY[]
+			// cleanly; never delete when a stream read error occurred.
+			if readErr == nil && !gotBodySection {
+				e.log.Warn().Uint32("uid", uid).Str("messageID", messageID).Msg("Empty message body — deleting ghost message")
+				if delErr := e.messageStore.Delete(messageID); delErr != nil {
+					e.log.Warn().Err(delErr).Str("messageID", messageID).Msg("Failed to delete ghost message")
+				}
 			}
 			continue
 		}
@@ -283,7 +301,6 @@ func (e *Engine) fetchMessageBodiesBatch(ctx context.Context, client *imapclient
 			Snippet:        snippet,
 			HasAttachments: parsed.HasAttachments,
 			Attachments:    parsed.Attachments,
-			RawBytes:       rawBytes,
 			SMIMEResult:    parsed.SMIMEResult,
 			SMIMERawBody:   parsed.SMIMERawBody,
 			SMIMEEncrypted: parsed.SMIMEEncrypted,
@@ -295,6 +312,9 @@ func (e *Engine) fetchMessageBodiesBatch(ctx context.Context, client *imapclient
 	}
 
 	if err := fetchCmd.Close(); err != nil {
+		if ctx.Err() == nil && (imapPkg.IsConnectionError(err) || len(results) == 0) {
+			return results, err
+		}
 		e.log.Warn().Err(err).
 			Int("fetched", len(results)).
 			Int("requested", len(uidToMessageID)).
@@ -452,6 +472,9 @@ func (e *Engine) FetchBodiesInBackground(ctx context.Context, accountID, folderI
 	if err != nil {
 		return fmt.Errorf("failed to get folder: %w", err)
 	}
+	if f == nil {
+		return fmt.Errorf("folder not found: %s", folderID)
+	}
 
 	// Calculate sync date cutoff
 	var sinceDate time.Time
@@ -502,6 +525,7 @@ func (e *Engine) FetchBodiesInBackground(ctx context.Context, accountID, folderI
 
 	// Tracking for error recovery and progress
 	failedBatches := 0 // consecutive batch failures
+	consecutiveEmpty := 0
 	// emptyRespAttempts counts, per message, how many times the server answered a
 	// body FETCH with nothing at all for it. It bounds the retry loop for a
 	// server that returns zero bodies, without permanently flagging the message
@@ -533,6 +557,42 @@ func (e *Engine) FetchBodiesInBackground(ctx context.Context, accountID, folderI
 	// Channel and pending state for pipelined processing
 	var pendingResultChan chan processingResult
 
+	drainPending := func() bool {
+		if pendingResultChan == nil {
+			return true
+		}
+		e.log.Debug().Msg("Waiting for previous batch goroutine to complete")
+		result := <-pendingResultChan
+		pendingResultChan = nil
+
+		e.markUnresolvedAsFailed(result.requestedIDs, result.bodyUpdates, result.sizes)
+
+		if len(result.bodyUpdates) > 0 {
+			if err := e.messageStore.UpdateBodiesBatch(result.bodyUpdates); err != nil {
+				e.log.Warn().Err(err).Msg("Failed to batch update bodies")
+				counters.failed.Add(int64(result.fetchedCount))
+				failedWrites++
+				if failedWrites > maxMessageRetries {
+					e.log.Error().Err(err).Int("failedWrites", failedWrites).
+						Msg("Too many consecutive body-write failures, aborting body fetch")
+					return false
+				}
+			} else {
+				counters.fetched.Add(int64(result.fetchedCount))
+				failedWrites = 0
+			}
+		} else {
+			e.log.Warn().Int("fetchedCount", result.fetchedCount).Msg("No body updates in result - bodies may be lost!")
+		}
+		if len(result.attachments) > 0 {
+			if err := e.attachmentStore.CreateBatch(result.attachments); err != nil {
+				e.log.Warn().Err(err).Msg("Failed to batch create attachments")
+			}
+		}
+		e.emitProgress(accountID, folderID, int(counters.fetched.Load()), totalWithoutBody, "bodies")
+		return true
+	}
+
 	// Start heartbeat logging for long operations - shows sync is alive during long fetches
 	heartbeatCtx, cancelHeartbeat := context.WithCancel(ctx)
 	defer cancelHeartbeat()
@@ -556,66 +616,16 @@ func (e *Engine) FetchBodiesInBackground(ctx context.Context, accountID, folderI
 	}()
 
 	for {
-		// Step 1: Wait for previous batch's goroutine (if any)
-		// Step 2: Apply DB updates from previous batch
-		if pendingResultChan != nil {
-			e.log.Debug().Msg("Waiting for previous batch goroutine to complete")
-			result := <-pendingResultChan
-			e.log.Debug().
-				Int("bodyUpdates", len(result.bodyUpdates)).
-				Int("attachments", len(result.attachments)).
-				Int("fetchedCount", result.fetchedCount).
-				Msg("Received result from processing goroutine")
-
-			// Persist parse failures via messages.body_failed so we never
-			// re-fetch these from IMAP again. A message is "resolved" if its
-			// parsed body is non-empty OR it's encrypted (encrypted bodies are
-			// intentionally empty until decrypted at view time). Everything
-			// else — including IDs the server didn't return — gets flagged.
-			e.markUnresolvedAsFailed(result.requestedIDs, result.bodyUpdates, result.sizes)
-
-			// Apply database updates - MUST complete before querying next batch
-			if len(result.bodyUpdates) > 0 {
-				e.log.Debug().Int("count", len(result.bodyUpdates)).Msg("Applying batch DB update")
-				if err := e.messageStore.UpdateBodiesBatch(result.bodyUpdates); err != nil {
-					e.log.Warn().Err(err).Msg("Failed to batch update bodies")
-					counters.failed.Add(int64(result.fetchedCount))
-					// A failed write leaves the rows still body_fetched=0, so the
-					// next iteration re-selects the identical candidates and the
-					// loop spins forever against a broken DB. Count it like a
-					// fetch failure so the retry bound applies.
-					failedWrites++
-					if failedWrites > maxMessageRetries {
-						e.log.Error().Err(err).Int("failedWrites", failedWrites).
-							Msg("Too many consecutive body-write failures, aborting body fetch")
-						e.pool.Release(conn)
-						return fmt.Errorf("body write failed %d times: %w", failedWrites, err)
-					}
-				} else {
-					counters.fetched.Add(int64(result.fetchedCount))
-					failedWrites = 0
-					e.log.Debug().Int64("fetched", counters.fetched.Load()).Int("total", totalWithoutBody).Msg("DB update successful")
-				}
-			} else {
-				e.log.Warn().Int("fetchedCount", result.fetchedCount).Msg("No body updates in result - bodies may be lost!")
-			}
-			if len(result.attachments) > 0 {
-				if err := e.attachmentStore.CreateBatch(result.attachments); err != nil {
-					e.log.Warn().Err(err).Msg("Failed to batch create attachments")
-					// Attachments failed but bodies were saved, don't count as failed
-				}
-			}
-
-			// Emit progress after DB update completes
-			e.log.Debug().Int64("fetched", counters.fetched.Load()).Int("total", totalWithoutBody).Msg("Emitting progress")
-			e.emitProgress(accountID, folderID, int(counters.fetched.Load()), totalWithoutBody, "bodies")
-			pendingResultChan = nil
+		// Step 1-2: Wait for previous batch's goroutine and apply DB updates
+		if !drainPending() {
+			e.pool.Release(conn)
+			return fmt.Errorf("body write failed %d times", failedWrites)
 		}
 
 		// Check context before starting new batch
 		if ctx.Err() != nil {
 			e.log.Debug().Msg("Body fetch cancelled")
-			e.pool.Release(conn)
+			e.pool.Discard(conn)
 			return ctx.Err()
 		}
 
@@ -747,7 +757,11 @@ func (e *Engine) FetchBodiesInBackground(ctx context.Context, accountID, folderI
 				// Re-select mailbox on new connection
 				_, err = conn.Client().SelectMailbox(ctx, f.Path)
 				if err != nil {
-					e.pool.Release(conn)
+					if ctx.Err() != nil {
+						e.pool.Discard(conn)
+					} else {
+						e.pool.Release(conn)
+					}
 					return fmt.Errorf("failed to select mailbox on new connection: %w", err)
 				}
 
@@ -804,8 +818,18 @@ func (e *Engine) FetchBodiesInBackground(ctx context.Context, accountID, folderI
 			// pending and will be retried, so counting all of them as failed
 			// would report progress the database does not reflect.
 			counters.failed.Add(int64(exhausted))
+			if exhausted > 0 {
+				consecutiveEmpty = 0
+			} else {
+				consecutiveEmpty++
+				if consecutiveEmpty > maxMessageRetries {
+					e.log.Warn().Int("consecutiveEmpty", consecutiveEmpty).Msg("Stopping body fetch after repeated empty server responses")
+					break
+				}
+			}
 			continue
 		}
+		consecutiveEmpty = 0
 
 		// Step 5: Launch goroutine to build body updates
 		// DB update will happen in step 2 of the NEXT iteration
@@ -863,32 +887,14 @@ func (e *Engine) FetchBodiesInBackground(ctx context.Context, accountID, folderI
 	}
 
 	// Handle final batch if there's pending work
-	if pendingResultChan != nil {
-		result := <-pendingResultChan
-
-		// Persist parse failures for the final batch via the same path as
-		// every other batch — see markUnresolvedAsFailed.
-		e.markUnresolvedAsFailed(result.requestedIDs, result.bodyUpdates, result.sizes)
-
-		if len(result.bodyUpdates) > 0 {
-			if err := e.messageStore.UpdateBodiesBatch(result.bodyUpdates); err != nil {
-				e.log.Warn().Err(err).Msg("Failed to batch update bodies (final)")
-				counters.failed.Add(int64(result.fetchedCount))
-			} else {
-				counters.fetched.Add(int64(result.fetchedCount))
-			}
-		}
-		if len(result.attachments) > 0 {
-			if err := e.attachmentStore.CreateBatch(result.attachments); err != nil {
-				e.log.Warn().Err(err).Msg("Failed to batch create attachments (final)")
-			}
-		}
-
-		e.emitProgress(accountID, folderID, int(counters.fetched.Load()), totalWithoutBody, "bodies")
-	}
+	drainPending()
 
 	// Release connection when done
-	e.pool.Release(conn)
+	if ctx.Err() != nil {
+		e.pool.Discard(conn)
+	} else {
+		e.pool.Release(conn)
+	}
 
 	// Log summary
 	if counters.failed.Load() > 0 {

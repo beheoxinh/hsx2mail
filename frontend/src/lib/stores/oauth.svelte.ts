@@ -17,7 +17,7 @@ import {
   GetAccount,
 } from '../../../wailsjs/go/app/App'
 // @ts-ignore - wailsjs runtime
-import { EventsOn, EventsOff } from '../../../wailsjs/runtime/runtime'
+import { EventsOn } from '../../../wailsjs/runtime/runtime'
 import { get } from 'svelte/store'
 import { _ } from '$lib/i18n'
 import { oauthErrorText } from '$lib/utils/oauthErrors'
@@ -59,6 +59,13 @@ class OAuthStore {
 
   // Event listener cleanup tracking
   private eventsInitialized = false
+  private eventUnsubs: (() => void)[] = []
+
+  private trackUnsub(unsub: unknown): void {
+    if (typeof unsub === 'function') {
+      this.eventUnsubs.push(unsub as () => void)
+    }
+  }
 
   /**
    * Initialize event listeners for OAuth events from backend.
@@ -68,15 +75,15 @@ class OAuthStore {
     if (this.eventsInitialized) return
     this.eventsInitialized = true
 
-    EventsOn('oauth:started', (data: { provider: string; authURL?: string }) => {
+    this.trackUnsub(EventsOn('oauth:started', (data: { provider: string; authURL?: string }) => {
       this.flowState = 'pending'
       this.flowProvider = data.provider as FlowProvider
       this.flowError = null
       this.flowResult = null
       this.authURL = data.authURL ?? null
-    })
+    }))
 
-    EventsOn('oauth:success', (data: { provider: string; email: string; expiresIn: number }) => {
+    this.trackUnsub(EventsOn('oauth:success', (data: { provider: string; email: string; expiresIn: number }) => {
       this.flowState = 'success'
       this.flowResult = {
         provider: data.provider as FlowProvider,
@@ -84,22 +91,22 @@ class OAuthStore {
         expiresIn: data.expiresIn,
       }
       this.flowError = null
-    })
+    }))
 
-    EventsOn('oauth:error', (data: { provider: string; error: string }) => {
+    this.trackUnsub(EventsOn('oauth:error', (data: { provider: string; error: string }) => {
       this.flowState = 'error'
       this.flowError = oauthErrorText(data.error)
       this.flowResult = null
-    })
+    }))
 
-    EventsOn('oauth:cancelled', () => {
+    this.trackUnsub(EventsOn('oauth:cancelled', () => {
       this.flowState = 'cancelled'
       this.flowError = null
       this.flowResult = null
-    })
+    }))
 
     // Listen for reauth required events (token refresh failed)
-    EventsOn('oauth:reauth-required', async (data: { accountId: string; provider: string; error: string }) => {
+    this.trackUnsub(EventsOn('oauth:reauth-required', async (data: { accountId: string; provider: string; error: string }) => {
       // Get account name for better UX
       let accountName = data.provider
       try {
@@ -117,7 +124,7 @@ class OAuthStore {
         message: get(_)('toast.oauthExpired', { values: { name: accountName } }),
         duration: 10000, // Show for 10 seconds
       })
-    })
+    }))
   }
 
   /**
@@ -128,11 +135,10 @@ class OAuthStore {
     if (!this.eventsInitialized) return
     this.eventsInitialized = false
 
-    EventsOff('oauth:started')
-    EventsOff('oauth:success')
-    EventsOff('oauth:error')
-    EventsOff('oauth:cancelled')
-    EventsOff('oauth:reauth-required')
+    for (const unsub of this.eventUnsubs) {
+      unsub()
+    }
+    this.eventUnsubs = []
   }
 
   /**
@@ -297,9 +303,11 @@ class OAuthStore {
 
     // Wait for the OAuth flow to complete
     return new Promise((resolve, reject) => {
+      let timeoutId: ReturnType<typeof setTimeout> | null = null
       const checkInterval = setInterval(() => {
         if (this.flowState === 'success' && this.flowResult) {
           clearInterval(checkInterval)
+          if (timeoutId) clearTimeout(timeoutId)
           // Save the pending tokens to the existing account
           SavePendingOAuthTokens(accountId)
             .then(() => {
@@ -312,18 +320,20 @@ class OAuthStore {
             })
         } else if (this.flowState === 'error') {
           clearInterval(checkInterval)
+          if (timeoutId) clearTimeout(timeoutId)
           const error = this.flowError || 'OAuth flow failed'
           this.reset()
           reject(new Error(error))
         } else if (this.flowState === 'cancelled') {
           clearInterval(checkInterval)
+          if (timeoutId) clearTimeout(timeoutId)
           this.reset()
           reject(new Error('OAuth flow was cancelled'))
         }
       }, 100)
 
       // Timeout after 5 minutes
-      setTimeout(() => {
+      timeoutId = setTimeout(() => {
         clearInterval(checkInterval)
         if (this.flowState === 'pending') {
           this.reset()
