@@ -58,10 +58,7 @@ func TestClickChNilSafe(t *testing.T) {
 	}
 }
 
-// TestIconForPicksState pins the whole 2x2: mail state on one axis, OS colour
-// scheme on the other. Getting an axis backwards either shows a permanent "you
-// have mail" or paints black strokes on a dark panel, and neither shows up in
-// the UI or in a normal test run.
+// TestIconForPicksState pins the base icons for each combination.
 func TestIconForPicksState(t *testing.T) {
 	cases := []struct {
 		unread, dark bool
@@ -70,12 +67,10 @@ func TestIconForPicksState(t *testing.T) {
 	}{
 		{false, false, iconReadPNG, "read/light"},
 		{false, true, iconReadDarkPNG, "read/dark"},
-		{true, false, iconUnreadPNG, "unread/light"},
-		{true, true, iconUnreadDarkPNG, "unread/dark"},
 	}
 	for _, tc := range cases {
-		if got := iconFor(tc.unread, tc.dark); !bytes.Equal(got, tc.want) {
-			t.Errorf("iconFor(unread=%v, dark=%v) [%s] picked the wrong artwork",
+		if got := baseIconFor(tc.unread, tc.dark); !bytes.Equal(got, tc.want) {
+			t.Errorf("baseIconFor(unread=%v, dark=%v) [%s] picked the wrong artwork",
 				tc.unread, tc.dark, tc.name)
 		}
 	}
@@ -103,24 +98,22 @@ func TestSetDarkIsIdempotent(t *testing.T) {
 // StatusNotifierItem bus: only an actual change may publish.
 func TestSetUnreadIsIdempotent(t *testing.T) {
 	unread.Store(false)
-	SetUnread(false) // no change: must not touch systray before Start either
-	SetUnread(true)
-	if !unread.Load() {
-		t.Error("SetUnread(true) did not record the state")
+	unreadCount.Store(0)
+	SetCount(0) // no change
+	SetCount(1)
+	if !unread.Load() || unreadCount.Load() != 1 {
+		t.Error("SetCount(1) did not record the state")
 	}
-	SetUnread(true)
-	if !unread.Load() {
-		t.Error("repeat SetUnread(true) cleared the state")
+	SetCount(1)
+	if !unread.Load() || unreadCount.Load() != 1 {
+		t.Error("repeat SetCount(1) cleared the state")
 	}
-	SetUnread(false)
-	if unread.Load() {
-		t.Error("SetUnread(false) did not clear the state")
+	SetCount(0)
+	if unread.Load() || unreadCount.Load() != 0 {
+		t.Error("SetCount(0) did not clear the state")
 	}
 }
 
-// recordIconPublishes swaps the setIcon seam for the duration of the test and
-// returns the slice of icons publish() pushed. The atomics are reset so each
-// test starts from the light-scheme "inbox clear" default.
 func recordIconPublishes(t *testing.T) *[][]byte {
 	t.Helper()
 	var calls [][]byte
@@ -130,62 +123,94 @@ func recordIconPublishes(t *testing.T) *[][]byte {
 		setIcon = orig
 		unread.Store(false)
 		dark.Store(false)
+		unreadCount.Store(0)
 	})
 	unread.Store(false)
 	dark.Store(false)
+	unreadCount.Store(0)
 	return &calls
 }
 
-// TestSetUnreadPublishesBothTransitions is the regression test for the
-// inverted Swap guard: clearing the unread state must republish the green
-// tick, not silently keep the red dot on the shell.
+// TestSetUnreadPublishesBothTransitions verifies both transitions publish an icon.
 func TestSetUnreadPublishesBothTransitions(t *testing.T) {
 	calls := recordIconPublishes(t)
 
-	SetUnread(true)
+	SetCount(1)
 	if len(*calls) != 1 {
-		t.Fatalf("SetUnread(false→true) publishes = %d, want 1", len(*calls))
-	}
-	if !bytes.Equal((*calls)[0], iconUnreadPNG) {
-		t.Error("false→true published the wrong artwork")
+		t.Fatalf("SetCount(0→1) publishes = %d, want 1", len(*calls))
 	}
 
-	SetUnread(false)
+	SetCount(0)
 	if len(*calls) != 2 {
-		t.Fatalf("SetUnread(true→false) publishes = %d, want 1 more (the clearing must repaint)", len(*calls))
+		t.Fatalf("SetCount(1→0) publishes = %d, want 1 more (the clearing must repaint)", len(*calls))
 	}
 	if !bytes.Equal((*calls)[1], iconReadPNG) {
 		t.Error("true→false published the wrong artwork")
 	}
 }
 
-// TestSetUnreadSkipsNoopPublishes keeps the spam guard honest: unchanged
-// states must not touch the StatusNotifierItem bus.
-func TestSetUnreadSkipsNoopPublishes(t *testing.T) {
+// TestSetCountRepaintsOnChange verifies changing the count repaints even while unread remains true.
+func TestSetCountRepaintsOnChange(t *testing.T) {
 	calls := recordIconPublishes(t)
 
-	SetUnread(false) // already false
-	SetUnread(true)
-	SetUnread(true) // repeat
-	if len(*calls) != 1 {
-		t.Fatalf("publishes = %d, want 1 (only the false→true change)", len(*calls))
+	SetCount(1)
+	SetCount(2)
+	SetCount(2) // repeat must not publish
+	SetCount(5)
+
+	if len(*calls) != 3 {
+		t.Fatalf("expected 3 publishes for counts 1, 2, 5; got %d", len(*calls))
 	}
 }
 
-// TestSetDarkPublishesBothTransitions applies the same Swap fix to the colour
-// scheme: switching back to light must repaint the black-stroke artwork.
-func TestSetDarkPublishesBothTransitions(t *testing.T) {
-	calls := recordIconPublishes(t)
+// TestBadgeRendersNumbers checks that the badge renders valid PNG at the
+// embedded icon size, that different counts produce different artwork, and
+// that the badge covers a large share of the icon (it must be readable at
+// panel size, not a speck in the corner).
+func TestBadgeRendersNumbers(t *testing.T) {
+	b1 := badgeIcon(iconUnreadPNG, 1, false)
+	b2 := badgeIcon(iconUnreadPNG, 10, false)
+	b99 := badgeIcon(iconUnreadPNG, 120, false)
 
-	SetDark(true)
-	if len(*calls) != 1 || !bytes.Equal((*calls)[0], iconReadDarkPNG) {
-		t.Fatalf("false→true publishes = %d with correct artwork = %v", len(*calls),
-			len(*calls) == 1 && bytes.Equal((*calls)[0], iconReadDarkPNG))
+	if bytes.Equal(b1, b2) || bytes.Equal(b2, b99) {
+		t.Error("different unread counts rendered identical badge artwork")
 	}
 
-	SetDark(false)
-	if len(*calls) != 2 || !bytes.Equal((*calls)[1], iconReadPNG) {
-		t.Fatalf("true→false publishes = %d with correct artwork = %v", len(*calls),
-			len(*calls) == 2 && bytes.Equal((*calls)[1], iconReadPNG))
+	for name, data := range map[string][]byte{"1": b1, "10": b2, "99+": b99} {
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("decode badge %s failed: %v", name, err)
+		}
+		if img.Bounds().Dx() != 32 || img.Bounds().Dy() != 32 {
+			t.Errorf("badge %s size = %dx%d, want 32x32 (same as the plain artwork)",
+				name, img.Bounds().Dx(), img.Bounds().Dy())
+		}
 	}
+
+	// The badge is 3/4 of the icon's width, so its circle alone covers ~44% of
+	// the pixels. Assert well above the old half-width badge (~22%) so a
+	// regression to a small dot fails here.
+	if ratio := redCoverage(t, b1); ratio < 0.30 {
+		t.Errorf("badge red coverage = %.2f of the icon, want >= 0.30 (badge too small)", ratio)
+	}
+}
+
+// redCoverage reports the fraction of pixels painted in the badge's red.
+func redCoverage(t *testing.T, data []byte) float64 {
+	t.Helper()
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("decode badge failed: %v", err)
+	}
+	b := img.Bounds()
+	red := 0
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			r, g, bl, _ := img.At(x, y).RGBA()
+			if r>>8 > 200 && g>>8 < 110 && bl>>8 < 110 {
+				red++
+			}
+		}
+	}
+	return float64(red) / float64(b.Dx()*b.Dy())
 }

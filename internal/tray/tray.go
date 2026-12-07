@@ -10,6 +10,7 @@ package tray
 
 import (
 	_ "embed"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -45,16 +46,18 @@ type Callbacks struct {
 	Quit func()
 }
 
-// The two live states. Both default to false, which is the light-scheme
-// "inbox clear" icon: the safe default before anything has been counted, and the
-// one that reads correctly on a light desktop.
+// The two live states and the live count. Both booleans default to false,
+// which is the light-scheme "inbox clear" icon: the safe default before
+// anything has been counted, and the one that reads correctly on a light
+// desktop.
 var (
-	unread atomic.Bool
-	dark   atomic.Bool
+	unread      atomic.Bool
+	dark        atomic.Bool
+	unreadCount atomic.Int32
 )
 
-// iconFor picks the tray artwork for the given mail and colour-scheme states.
-func iconFor(hasUnread, isDark bool) []byte {
+// baseIconFor picks the base tray artwork for the mail and colour-scheme states.
+func baseIconFor(hasUnread, isDark bool) []byte {
 	switch {
 	case hasUnread && isDark:
 		return iconUnreadDarkPNG
@@ -67,6 +70,16 @@ func iconFor(hasUnread, isDark bool) []byte {
 	}
 }
 
+// iconFor returns the icon to paint, baking the unread count into a red badge
+// when mail is waiting.
+func iconFor(hasUnread, isDark bool) []byte {
+	base := baseIconFor(hasUnread, isDark)
+	if !hasUnread {
+		return base
+	}
+	return badgeIcon(base, int(unreadCount.Load()), isDark)
+}
+
 // publish pushes the current state to the shell. Safe before Start and from any
 // goroutine: fyne systray keeps the payload and does nothing until its event
 // loop exists.
@@ -77,29 +90,61 @@ var setIcon = systray.SetIcon
 
 func publish() {
 	setIcon(iconFor(unread.Load(), dark.Load()))
+	updateTooltip()
+}
+
+// updateTooltip sets a helpful hover text on desktops whose tray supports it
+// (GNOME with AppIndicator, KDE, Windows).
+func updateTooltip() {
+	n := unreadCount.Load()
+	switch {
+	case n <= 0:
+		systray.SetTooltip("Hsx2Mail — Inbox clear")
+	case n == 1:
+		systray.SetTooltip("Hsx2Mail — 1 unread message")
+	default:
+		systray.SetTooltip(fmt.Sprintf("Hsx2Mail — %d unread messages", n))
+	}
 }
 
 // SetUnread switches the tray icon between the two mail states: a red dot while
-// mail is waiting, a green tick once the inbox is clear. A no-op when the state
-// has not changed, so callers can invoke it on every sync without spamming the
-// StatusNotifierItem bus.
+// mail is waiting, a green tick once the inbox is clear. Kept for callers who
+// only know a boolean.
 func SetUnread(hasUnread bool) {
-	// Swap returns the PREVIOUS value, so the no-op case is old == new in
-	// both directions. Guarding on the old value alone (as this once did)
-	// skipped the true→false publish: the dot never cleared after the inbox
-	// did, because the "nothing changed" early-return fired exactly on the
-	// clearing transition.
-	if unread.Swap(hasUnread) == hasUnread {
+	if hasUnread {
+		SetCount(1)
+		return
+	}
+	SetCount(0)
+}
+
+// SetCount updates the tray icon and badge with the live unread count.
+// A no-op when the count has not changed, safe to call before Start and from
+// any goroutine. Passing 0 switches to the "inbox clear" icon.
+func SetCount(count int) {
+	if count < 0 {
+		count = 0
+	}
+	targetCount := int32(count)
+	targetUnread := count > 0
+
+	oldCount := unreadCount.Swap(targetCount)
+	oldUnread := unread.Swap(targetUnread)
+
+	// Skip publish only when BOTH the boolean state and the count are
+	// identical. A count transition (e.g. 1 -> 2) keeps unread == true, but
+	// MUST repaint the badge with the new number.
+	if oldCount == targetCount && oldUnread == targetUnread {
 		return
 	}
 	publish()
 }
 
 // SetDark switches the tray artwork between the light-scheme (black strokes) and
-// dark-scheme (white strokes) renderings. Like SetUnread it is a no-op when
+// dark-scheme (white strokes) renderings. Like SetCount it is a no-op when
 // nothing changed, and safe to call before Start.
 func SetDark(isDark bool) {
-	// Same Swap semantics as SetUnread: skip only when the state is
+	// Same Swap semantics as SetCount: skip only when the state is
 	// unchanged, so dark→light repaints as well as light→dark.
 	if dark.Swap(isDark) == isDark {
 		return
@@ -131,7 +176,6 @@ func Start(cb Callbacks) {
 		systray.Run(func() {
 			publish()
 			systray.SetTitle("Hsx2Mail")
-			systray.SetTooltip("Hsx2Mail")
 
 			show := addItem("Show Mail Client", "Show the window", cb.Show)
 			syncNow := addItem("Sync All Mail Now", "Check all accounts for new mail", cb.Sync)

@@ -308,8 +308,16 @@ func (a *App) handleIdleNewMail(event imap.MailEvent) {
 				"folderId":  folderID,
 			})
 		}
+		a.refreshUnreadIndicators()
 		return
 	}
+
+	// Publish the new unread count before any body fetch: SyncAccountInboxBlocking
+	// has already written the folder counts, and the tray icon must flip the
+	// instant the IDLE event is reconciled — waiting for the body-fetch
+	// goroutine below left the icon stale for as long as the fetch ran (and for
+	// good when that goroutine was skipped).
+	a.refreshUnreadIndicators()
 
 	// Trigger system notification immediately if new mail was detected
 	if newMailInfo != nil && newMailInfo.Count > 0 {
@@ -353,7 +361,9 @@ func (a *App) handleIdleNewMail(event imap.MailEvent) {
 						"folderId":  fID,
 					})
 				}
-				// Keep the shell badge in step with the sidebar count.
+				// Keep the shell badge in step with the sidebar count even if the
+				// body-fetch goroutine never emits folder:synced (cancellation/path
+				// edge cases). IDLE-triggered syncs routinely change unread totals.
 				a.refreshUnreadIndicators()
 				// Emit folder counts changed so sidebar unread badge updates
 				if updatedFolder, err := a.folderStore.Get(fID); err == nil && updatedFolder != nil {
@@ -1094,7 +1104,7 @@ func (a *App) refreshUnreadIndicators() {
 		log.Debug().Err(err).Msg("Could not read unread count for the tray and dock badge")
 		return
 	}
-	tray.SetUnread(count > 0)
+	tray.SetCount(count)
 	if a.launcherBadge != nil {
 		a.launcherBadge.SetCount(count)
 	}
